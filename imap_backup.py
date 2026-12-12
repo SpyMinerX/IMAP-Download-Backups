@@ -13,8 +13,8 @@ built-in "Browse" tab shows the backup like a normal inbox. Re-running a backup 
 downloads mails that are not on the drive yet. Nothing is ever deleted from the drive.
 Only the Python standard library is used.
 """
-import base64, email, email.policy, email.utils, html, imaplib, json, os, platform, re
-import secrets, socket, string, sys, threading, time, webbrowser
+import base64, email, email.parser, email.policy, email.utils, html, imaplib, json, os, platform, re
+import secrets, socket, ssl, string, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
@@ -60,15 +60,24 @@ class Job:
         self.lock = threading.Lock()
         self.running = False
         self.log = []
-        self.progress = {"folder": "", "done": 0, "total": 0, "folders_done": 0, "folders_total": 0}
         self.stop = False
+        self.reset()
 
-    def say(self, msg):
+    def reset(self):
+        self.progress = {"phase": "idle", "folder": "", "folders_done": 0, "folders_total": 0,
+                         "server_total": 0, "need_total": 0, "done": 0, "bytes": 0,
+                         "folder_done": 0, "folder_total": 0, "current": "",
+                         "started": 0, "last_activity": 0, "finished": False}
+
+    def say(self, msg, kind="info"):
         with self.lock:
-            self.log.append(msg)
-            self.log = self.log[-500:]
+            self.log.append({"t": time.strftime("%H:%M:%S"), "k": kind, "m": msg})
+            self.log = self.log[-400:]
+        self.progress["last_activity"] = time.time()
 
 JOB = Job()
+BATCH = 25
+RETRIES = 6
 
 def parse_list_line(line):
     if isinstance(line, bytes):
@@ -80,7 +89,7 @@ def parse_list_line(line):
     name = m["name"].strip()
     if name.startswith('"') and name.endswith('"'):
         name = re.sub(r"\\(.)", r"\1", name[1:-1])
-    return m["flags"], delim, name
+    return m["flags"], delim, utf7_decode(name)
 
 def quote_mailbox(name):
     return '"' + utf7_encode(name).replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -88,9 +97,9 @@ def quote_mailbox(name):
 def connect(p):
     port = int(p.get("port") or (993 if p.get("ssl", True) else 143))
     if p.get("ssl", True):
-        c = imaplib.IMAP4_SSL(p["host"], port, timeout=60)
+        c = imaplib.IMAP4_SSL(p["host"], port, timeout=90)
     else:
-        c = imaplib.IMAP4(p["host"], port, timeout=60)
+        c = imaplib.IMAP4(p["host"], port, timeout=90)
     c.login(p["user"], p["password"])
     return c
 
@@ -110,116 +119,172 @@ def save_json(path, data):
 def account_dir(root, host, user):
     return os.path.join(root, BACKUP_DIR, safe_name(f"{user}@{host}"))
 
+def human_bytes(n):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+def select_folder(c, name):
+    typ, d = c.select(quote_mailbox(name), readonly=True)
+    if typ != "OK":
+        raise RuntimeError(f"cannot open folder {name}: {d}")
+    uv = (c.response("UIDVALIDITY")[1] or [b""])[0]
+    uv = uv.decode() if isinstance(uv, bytes) else str(uv)
+    typ, d = c.uid("SEARCH", None, "ALL")
+    return uv, [int(x) for x in (d[0] or b"").split()]
+
+def with_retry(sess, what, fn):
+    """Run fn(connection); on network trouble reconnect and try again."""
+    for attempt in range(1, RETRIES + 1):
+        try:
+            return fn(sess["c"])
+        except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
+            JOB.say(f"Connection problem while {what} ({e}). Reconnecting – attempt {attempt}/{RETRIES} …", "warn")
+            if attempt == RETRIES:
+                raise
+            time.sleep(min(2 * attempt, 10))
+            try:
+                sess["c"].shutdown()
+            except Exception:
+                pass
+            sess["c"] = connect(sess["p"])
+            JOB.say("Reconnected, continuing", "ok")
+
 def run_backup(p):
     J = JOB
+    P = J.progress
     try:
         root = p["root"]
         if not os.path.isdir(root):
             raise RuntimeError("Backup drive/folder does not exist")
         acc = account_dir(root, p["host"], p["user"])
         os.makedirs(acc, exist_ok=True)
-        base = os.path.join(root, BACKUP_DIR)
-        save_json(os.path.join(base, "backup.json"), {"app": "imap-backup", "version": 1})
+        save_json(os.path.join(root, BACKUP_DIR, "backup.json"), {"app": "imap-backup", "version": 1})
         save_json(os.path.join(acc, "account.json"), {
             "host": p["host"], "port": p.get("port"), "user": p["user"], "ssl": p.get("ssl", True)})
+        P.update(phase="connecting", started=time.time())
         J.say(f"Connecting to {p['host']} …")
-        c = connect(p)
-        typ, data = c.list()
+        sess = {"p": p, "c": connect(p)}
+        J.say("Logged in", "ok")
+        typ, data = sess["c"].list()
         folders = []
         for line in data:
-            if not line:
-                continue
-            r = parse_list_line(line)
+            r = parse_list_line(line) if line else None
             if r and "\\noselect" not in r[0].lower():
                 folders.append(r)
-        J.say(f"Found {len(folders)} folders")
-        J.progress["folders_total"] = len(folders)
-        total_new = 0
+        folders.sort(key=lambda r: (r[2].upper() != "INBOX", r[2].lower()))  # INBOX first
+        P.update(folders_total=len(folders), phase="scanning")
+        J.say(f"Found {len(folders)} folders – counting mails …")
+
+        plans = []
         for i, (flags, delim, name) in enumerate(folders):
             if J.stop:
-                J.say("Stopped by user")
                 break
-            J.progress.update(folder=name, done=0, total=0, folders_done=i)
-            total_new += backup_folder(c, p, acc, name, delim)
-        J.progress["folders_done"] = len(folders)
+            P.update(folder=name, folders_done=i)
+            parts = name.split(delim) if delim else [name]
+            fdir = os.path.join(acc, *[safe_name(x) for x in parts])
+            os.makedirs(fdir, exist_ok=True)
+            state_path = os.path.join(fdir, ".state.json")
+            state = load_json(state_path, {"uidvalidity": None, "uids": []})
+            uv, uids = with_retry(sess, f"scanning {name}", lambda c: select_folder(c, name))
+            if state["uidvalidity"] not in (None, uv):
+                J.say(f"{name}: server renumbered mails (UIDVALIDITY changed) – re-checking everything", "warn")
+                state["uids"] = []
+            state.update(uidvalidity=uv, imap_name=name)
+            have = set(state["uids"])
+            todo = [u for u in uids if u not in have]
+            P["server_total"] += len(uids)
+            P["need_total"] += len(todo)
+            J.say(f"{name}: {len(uids):,} mails on server, {len(todo):,} to download")
+            plans.append({"name": name, "fdir": fdir, "state_path": state_path, "state": state,
+                          "todo": todo, "total": len(uids)})
+
+        J.say(f"Total on server: {P['server_total']:,} mails · to download now: {P['need_total']:,}", "ok")
+        P.update(phase="downloading", started=time.time())
+        for i, pl in enumerate(plans):
+            if J.stop:
+                J.say("Stopped by user", "warn")
+                break
+            P.update(folder=pl["name"], folders_done=i, folder_done=0, folder_total=len(pl["todo"]))
+            if pl["todo"]:
+                download_folder(sess, pl)
+        P.update(folders_done=len(plans), phase="done", finished=not J.stop)
         try:
-            c.logout()
+            sess["c"].logout()
         except Exception:
             pass
-        J.say(f"Finished. {total_new} new mails saved.")
+        secs = max(time.time() - P["started"], 1)
+        J.say(f"Finished: {P['done']:,} new mails ({human_bytes(P['bytes'])}) in {int(secs // 60)} min {int(secs % 60)} s", "ok")
     except Exception as e:
-        J.say(f"ERROR: {e}")
+        P["phase"] = "error"
+        J.say(f"ERROR: {e}", "err")
     finally:
         J.running = False
 
-def backup_folder(c, p, acc, name, delim):
-    J = JOB
-    parts = name.split(delim) if delim else [name]
-    fdir = os.path.join(acc, *[safe_name(x) for x in parts])
-    os.makedirs(fdir, exist_ok=True)
-    state_path = os.path.join(fdir, ".state.json")
-    state = load_json(state_path, {"uidvalidity": None, "uids": []})
-    try:
-        typ, d = c.select(quote_mailbox(name), readonly=True)
+def download_folder(sess, pl):
+    J, P = JOB, JOB.progress
+    name, fdir, state = pl["name"], pl["fdir"], pl["state"]
+    todo = pl["todo"]
+    last_save = time.time()
+    k = 0
+    while k < len(todo) and not J.stop:
+        batch = todo[k:k + BATCH]
+
+        def fetch(c):
+            # (re)select on every call so this also works right after a reconnect
+            if sess.get("sel") != (c, name):
+                select_folder(c, name)
+                sess["sel"] = (c, name)
+            return c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
+
+        typ, d = with_retry(sess, f"downloading {name}", fetch)
         if typ != "OK":
-            J.say(f"  skip {name}: {d}")
-            return 0
-        uv = (c.response("UIDVALIDITY")[1] or [b""])[0]
-        uv = uv.decode() if isinstance(uv, bytes) else str(uv)
-        if state["uidvalidity"] not in (None, uv):
-            J.say(f"  {name}: server renumbered mails (UIDVALIDITY changed) – re-checking everything")
-            state["uids"] = []
-        state["uidvalidity"] = uv
-        state["imap_name"] = name
-        typ, d = c.uid("SEARCH", None, "ALL")
-        uids = [int(x) for x in (d[0] or b"").split()]
-        have = set(state["uids"])
-        todo = [u for u in uids if u not in have]
-        J.progress.update(total=len(todo), done=0)
-        J.say(f"{name}: {len(uids)} on server, {len(todo)} new")
-        done = 0
-        for k in range(0, len(todo), 10):
-            if J.stop:
-                break
-            batch = todo[k:k + 10]
-            typ, d = c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
-            if typ != "OK":
-                raise RuntimeError(f"fetch failed in {name}")
-            for item in d:
-                if not isinstance(item, tuple):
-                    continue
-                head = item[0].decode("utf-8", "replace")
-                m = re.search(r"UID (\d+)", head)
-                if not m:
-                    continue
-                uid = int(m.group(1))
-                fn = os.path.join(fdir, f"{uv}_{uid}.eml")
-                with open(fn + ".part", "wb") as f:
-                    f.write(item[1])
-                os.replace(fn + ".part", fn)
-                try:
-                    t = imaplib.Internaldate2tuple(item[0])
-                    if t:
-                        ts = time.mktime(t)
-                        os.utime(fn, (ts, ts))
-                except Exception:
-                    pass
-                state["uids"].append(uid)
-                done += 1
-                J.progress["done"] = done
-            save_json(state_path, state)
-        save_json(state_path, state)
-        return done
-    except (imaplib.IMAP4.abort, socket.error, OSError) as e:
-        J.say(f"  connection problem in {name}: {e}; reconnecting")
-        save_json(state_path, state)
-        try:
-            c.shutdown()
-        except Exception:
-            pass
-        nc = connect(p)
-        c.__dict__.update(nc.__dict__)  # reuse the same object with the new connection
-        return 0
+            raise RuntimeError(f"fetch failed in {name}: {d}")
+        got = set()
+        for item in d:
+            if not isinstance(item, tuple):
+                continue
+            m = re.search(r"UID (\d+)", item[0].decode("utf-8", "replace"))
+            if not m:
+                continue
+            uid = int(m.group(1))
+            fn = os.path.join(fdir, f"{state['uidvalidity']}_{uid}.eml")
+            with open(fn + ".part", "wb") as f:
+                f.write(item[1])
+            os.replace(fn + ".part", fn)
+            try:
+                t = imaplib.Internaldate2tuple(item[0])
+                if t:
+                    ts = time.mktime(t)
+                    os.utime(fn, (ts, ts))
+            except Exception:
+                pass
+            try:
+                h = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(item[1][:20000])
+                P["current"] = f"{name} › {str(h['subject'] or '(no subject)')[:90]}"
+            except Exception:
+                P["current"] = f"{name} › {os.path.basename(fn)}"
+            state["uids"].append(uid)
+            got.add(uid)
+            P["done"] += 1
+            P["folder_done"] += 1
+            P["bytes"] += len(item[1])
+            P["last_activity"] = time.time()
+        missing = [u for u in batch if u not in got]
+        if missing:
+            J.say(f"{name}: {len(missing)} mails vanished from the server meanwhile, skipped", "warn")
+        k += len(batch)
+        if time.time() - last_save > 5 or k >= len(todo):
+            save_json(pl["state_path"], state)
+            last_save = time.time()
+        if k % (BATCH * 4) == 0 or k >= len(todo):
+            el = max(time.time() - P["started"], 1)
+            J.say(f"{name}: {P['folder_done']:,}/{P['folder_total']:,} · overall {P['done']:,}/{P['need_total']:,} · "
+                  f"{human_bytes(P['bytes'])} · {P['done'] / el:.1f} mails/s")
+    save_json(pl["state_path"], state)
+    J.say(f"{name}: done ({P['folder_done']:,} mails)", "ok")
+
 
 # ───────────────────────── Browsing ─────────────────────────
 
@@ -387,7 +452,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, list_drives())
             if u.path == "/api/status":
                 with JOB.lock:
-                    return self._send(200, {"running": JOB.running, "log": JOB.log, "progress": JOB.progress})
+                    return self._send(200, {"running": JOB.running, "log": JOB.log, "now": time.time(),
+                                            "progress": JOB.progress})
             root = g("root")
             if u.path == "/api/accounts":
                 if not valid_root(root):
@@ -434,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not p.get(k):
                         return self._send(400, {"error": f"Missing {k}"})
                 JOB.running, JOB.stop, JOB.log = True, False, []
-                JOB.progress.update(folder="", done=0, total=0, folders_done=0, folders_total=0)
+                JOB.reset()
                 threading.Thread(target=run_backup, args=(p,), daemon=True).start()
                 return self._send(200, {"ok": True})
             if u.path == "/api/quit":
@@ -454,71 +520,107 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>IMAP Backup</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
+:root{--ac:#5b5ff0;--ac2:#8a4fe8;--bg:#f2f3f8;--card:#fff;--bd:#e3e5ee;--tx:#1b1d2a;--mut:#6b7086}
 *{box-sizing:border-box}
-body{margin:0;font:14px -apple-system,system-ui,Segoe UI,sans-serif;color:#1d1d1f;background:#f5f5f7;height:100vh;display:flex;flex-direction:column}
-header{background:#fff;border-bottom:1px solid #d8d8dc;padding:8px 16px;display:flex;gap:16px;align-items:center}
-header h1{font-size:16px;margin:0 12px 0 0}
-.tab{border:0;background:none;padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer}
-.tab.on{background:#0071e3;color:#fff}
+body{margin:0;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;color:var(--tx);background:var(--bg);height:100vh;display:flex;flex-direction:column}
+header{background:linear-gradient(120deg,var(--ac),var(--ac2));color:#fff;padding:10px 20px;display:flex;gap:10px;align-items:center;box-shadow:0 2px 12px #5b5ff055;z-index:2}
+header h1{font-size:17px;margin:0 18px 0 8px;font-weight:650;letter-spacing:.2px}
+header svg{width:30px;height:30px;filter:drop-shadow(0 2px 4px #0003)}
+.tab{border:0;background:#ffffff22;color:#fff;padding:7px 16px;border-radius:20px;font:inherit;cursor:pointer;transition:.15s}
+.tab:hover{background:#ffffff38}.tab.on{background:#fff;color:var(--ac);font-weight:600}
+header .s{background:#ffffff22;color:#fff}
 main{flex:1;min-height:0;display:flex}
 section{display:none;flex:1;min-width:0}
 section.on{display:flex}
-#backup{padding:24px;gap:24px;overflow:auto;flex-wrap:wrap;align-content:flex-start}
-.card{background:#fff;border:1px solid #d8d8dc;border-radius:10px;padding:16px;width:420px}
-.card h2{margin:0 0 10px;font-size:15px}
-label{display:block;margin:8px 0 3px;font-size:12px;color:#555}
-input[type=text],input[type=password],input[type=number]{width:100%;padding:7px 9px;border:1px solid #c4c4c9;border-radius:6px;font:inherit}
-button.p{background:#0071e3;color:#fff;border:0;border-radius:6px;padding:8px 14px;font:inherit;cursor:pointer;margin-top:12px}
-button.s{background:#e8e8ed;border:0;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
-button:disabled{opacity:.5}
-.drive{display:flex;justify-content:space-between;padding:8px;border:1px solid #d8d8dc;border-radius:6px;margin:4px 0;cursor:pointer}
-.drive.sel{border-color:#0071e3;background:#eaf3ff}
-.badge{font-size:11px;background:#28a745;color:#fff;border-radius:10px;padding:1px 8px;align-self:center}
-#log{background:#111;color:#cfc;font:12px ui-monospace,Menlo,monospace;padding:10px;border-radius:8px;height:260px;overflow:auto;white-space:pre-wrap;margin-top:8px}
-progress{width:100%;margin-top:8px}
+#backup{padding:24px;gap:20px;overflow:auto;flex-wrap:wrap;align-content:flex-start}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:18px 20px;width:430px;box-shadow:0 4px 18px #1b1d2a0d}
+.card h2{margin:0 0 12px;font-size:15px;display:flex;align-items:center;gap:8px}
+.card h2 i{font-style:normal;background:linear-gradient(120deg,var(--ac),var(--ac2));color:#fff;width:22px;height:22px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px}
+label{display:block;margin:10px 0 4px;font-size:12px;color:var(--mut);font-weight:500}
+input[type=text],input[type=password],input[type=number],input[type=search]{width:100%;padding:8px 10px;border:1px solid var(--bd);border-radius:8px;font:inherit;background:#fafbff;transition:.15s}
+input:focus{outline:0;border-color:var(--ac);box-shadow:0 0 0 3px #5b5ff026;background:#fff}
+button.p{background:linear-gradient(120deg,var(--ac),var(--ac2));color:#fff;border:0;border-radius:9px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;margin-top:14px;box-shadow:0 4px 12px #5b5ff044;transition:.15s}
+button.p:hover{transform:translateY(-1px)}
+button.s{background:#eceefa;border:0;border-radius:8px;padding:7px 12px;font:inherit;cursor:pointer;color:var(--tx)}
+button.s:hover{background:#e0e3f6}
+button:disabled{opacity:.5;cursor:default;transform:none!important}
+.drive{display:flex;justify-content:space-between;gap:8px;padding:10px 12px;border:1px solid var(--bd);border-radius:10px;margin:6px 0;cursor:pointer;transition:.15s}
+.drive:hover{border-color:#b9bcf5}.drive.sel{border-color:var(--ac);background:#f0f0ff;box-shadow:0 0 0 3px #5b5ff01f}
+.drive small{display:block;color:var(--mut)}
+.badge{font-size:11px;background:#1fb978;color:#fff;border-radius:10px;padding:2px 9px;align-self:center;white-space:nowrap}
+#prog-card{width:100%;max-width:884px}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:4px 0 14px}
+.tile{background:#f6f7fd;border-radius:10px;padding:10px 12px}
+.tile b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
+.tile span{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.5px}
+.pbar{height:14px;background:#e9ebf7;border-radius:8px;overflow:hidden}
+.pbar div{height:100%;width:0;border-radius:8px;background:linear-gradient(120deg,var(--ac),var(--ac2));transition:width .5s}
+.pbar.run div{background-image:linear-gradient(45deg,#ffffff30 25%,transparent 25%,transparent 50%,#ffffff30 50%,#ffffff30 75%,transparent 75%),linear-gradient(120deg,var(--ac),var(--ac2));background-size:24px 24px,100% 100%;animation:mv 1s linear infinite}
+@keyframes mv{to{background-position:24px 0,0 0}}
+.pct{display:flex;justify-content:space-between;font-size:12px;color:var(--mut);margin:6px 0 10px}
+#now{display:flex;align-items:center;gap:10px;font-size:13px;background:#f6f7fd;border-radius:10px;padding:9px 12px;min-height:38px}
+#now .dot{width:10px;height:10px;border-radius:50%;background:#aab;flex:none}
+#now.run .dot{background:#1fb978;animation:pu 1.2s infinite}
+#now.err .dot{background:#e5484d}
+@keyframes pu{0%{box-shadow:0 0 0 0 #1fb97888}100%{box-shadow:0 0 0 10px #1fb97800}}
+#now span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#log{background:#14152a;border-radius:10px;font:12px ui-monospace,Menlo,Consolas,monospace;padding:10px 12px;height:230px;overflow:auto;margin-top:12px}
+#log div{padding:1px 0;white-space:pre-wrap}#log .t{color:#6b7099;margin-right:8px}
+.k-info{color:#d5d8f5}.k-ok{color:#5be0a0}.k-warn{color:#f5c25b}.k-err{color:#ff7b80}
 #browse{flex-direction:column}
-.bar{padding:8px 12px;background:#fff;border-bottom:1px solid #d8d8dc;display:flex;gap:8px;align-items:center}
-.bar select,.bar input{padding:5px 8px;border:1px solid #c4c4c9;border-radius:6px;font:inherit}
+.bar{padding:10px 14px;background:#fff;border-bottom:1px solid var(--bd);display:flex;gap:10px;align-items:center}
+.bar select{padding:7px 10px;border:1px solid var(--bd);border-radius:8px;font:inherit;background:#fafbff}
+#broot{color:var(--mut);font-size:12px}
 .panes{flex:1;min-height:0;display:flex}
-#folders{width:210px;overflow:auto;background:#fafafa;border-right:1px solid #d8d8dc}
-.f{padding:6px 10px;cursor:pointer;display:flex;justify-content:space-between;white-space:nowrap}
-.f:hover{background:#eee}.f.on{background:#0071e3;color:#fff}
-.f span{opacity:.6;font-size:12px;margin-left:8px}
-#list{width:380px;overflow:auto;background:#fff;border-right:1px solid #d8d8dc}
-.m{padding:8px 12px;border-bottom:1px solid #eee;cursor:pointer}
-.m:hover{background:#f3f3f6}.m.on{background:#0071e3;color:#fff}
+#folders{width:220px;overflow:auto;background:#fafbff;border-right:1px solid var(--bd);padding:6px}
+.f{padding:7px 10px;cursor:pointer;display:flex;justify-content:space-between;white-space:nowrap;border-radius:8px;margin-bottom:1px}
+.f:hover{background:#eceefa}.f.on{background:linear-gradient(120deg,var(--ac),var(--ac2));color:#fff}
+.f span{opacity:.65;font-size:12px;margin-left:8px}
+#list{width:390px;overflow:auto;background:#fff;border-right:1px solid var(--bd)}
+.m{padding:10px 14px;border-bottom:1px solid #eff0f7;cursor:pointer}
+.m:hover{background:#f6f7fd}.m.on{background:#eceeff;box-shadow:inset 3px 0 0 var(--ac)}
 .m b,.m div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
-.m small{opacity:.7}
+.m div{color:var(--mut);font-size:13px}.m small{color:#9aa0b8}
 #view{flex:1;min-width:0;background:#fff;display:flex;flex-direction:column;overflow:auto}
-#hdr{padding:12px 16px;border-bottom:1px solid #eee}
-#hdr h3{margin:0 0 6px}
-#hdr div{color:#555;font-size:13px}
-#atts{padding:8px 16px;display:flex;gap:8px;flex-wrap:wrap}
-#atts a{background:#e8e8ed;padding:4px 10px;border-radius:14px;color:#1d1d1f;text-decoration:none;font-size:13px}
+#hdr{padding:16px 20px;border-bottom:1px solid var(--bd)}
+#hdr h3{margin:0 0 8px;font-size:18px}
+#hdr div{color:var(--mut);font-size:13px;margin-top:2px}
+#atts{padding:10px 20px;display:flex;gap:8px;flex-wrap:wrap}
+#atts a{background:#eceefa;padding:5px 12px;border-radius:16px;color:var(--tx);text-decoration:none;font-size:13px}
+#atts a:hover{background:#dfe2fa}
 #body{flex:1;border:0;width:100%;min-height:300px}
-.empty{color:#888;padding:30px;text-align:center}
+.empty{color:#9aa0b8;padding:34px;text-align:center}
 </style></head><body>
-<header><h1>📬 IMAP Backup</h1>
+<header><svg viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#fff" opacity=".18"/><rect x="14" y="10" width="36" height="22" rx="4" fill="#fff"/><path d="M16 13l16 12 16-12" fill="none" stroke="#7b3fe4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 35v8m-5-4l5 5 5-5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><rect x="12" y="47" width="40" height="9" rx="4" fill="#fff"/><circle cx="45" cy="51.5" r="2" fill="#1fb978"/></svg><h1>IMAP Backup</h1>
 <button class="tab on" data-t="backup">Backup</button><button class="tab" data-t="browse">Browse</button><span style="flex:1"></span><button class="s" onclick="quit()">Quit</button></header>
 <main>
 <section id="backup" class="on">
- <div class="card"><h2>1. Choose backup drive</h2>
+ <div class="card"><h2><i>1</i>Backup drive</h2>
   <div id="drives"></div>
   <label>…or type a folder path</label><input type="text" id="root" placeholder="/Volumes/MyUSB">
-  <button class="s" onclick="loadDrives()" style="margin-top:8px">Refresh drives</button>
-  <div id="rootinfo" style="margin-top:8px;font-size:12px;color:#555"></div>
+  <button class="s" onclick="loadDrives()" style="margin-top:10px">↻ Refresh drives</button>
+  <div id="rootinfo" style="margin-top:10px;font-size:12px;color:var(--mut)"></div>
  </div>
- <div class="card"><h2>2. IMAP account</h2>
+ <div class="card"><h2><i>2</i>IMAP account</h2>
   <label>Server</label><input type="text" id="host" placeholder="imap.example.com">
-  <div style="display:flex;gap:8px"><div style="flex:1"><label>Port</label><input type="number" id="port" value="993"></div>
-  <div style="flex:1"><label>&nbsp;</label><label style="margin:8px 0"><input type="checkbox" id="ssl" checked onchange="port.value=ssl.checked?993:143"> SSL/TLS</label></div></div>
+  <div style="display:flex;gap:10px"><div style="flex:1"><label>Port</label><input type="number" id="port" value="993"></div>
+  <div style="flex:1"><label>&nbsp;</label><label style="margin:9px 0;color:var(--tx)"><input type="checkbox" id="ssl" checked onchange="port.value=ssl.checked?993:143"> SSL/TLS</label></div></div>
   <label>Username</label><input type="text" id="user" autocomplete="off">
-  <label>Password (never saved; use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
-  <button class="p" id="go" onclick="start()">Start / update backup</button>
-  <button class="s" id="stop" onclick="stopJob()" style="display:none">Stop</button>
+  <label>Password (never saved – use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
+  <button class="p" id="go" onclick="start()">⬇ Start / update backup</button>
+  <button class="s" id="stop" onclick="stopJob()" style="display:none;margin-left:8px">Stop</button>
  </div>
- <div class="card" style="width:870px;max-width:100%"><h2>Progress</h2><progress id="prog" value="0" max="1"></progress>
-  <div id="ptext" style="font-size:12px;color:#555"></div><div id="log"></div></div>
+ <div class="card" id="prog-card"><h2><i>3</i>Progress</h2>
+  <div class="tiles">
+   <div class="tile"><span>On server</span><b id="t-server">–</b></div>
+   <div class="tile"><span>Downloaded</span><b id="t-done">–</b></div>
+   <div class="tile"><span>Speed</span><b id="t-speed">–</b></div>
+   <div class="tile"><span>Time left</span><b id="t-eta">–</b></div>
+  </div>
+  <div class="pbar" id="pbar"><div id="pfill"></div></div>
+  <div class="pct"><span id="pl">Ready</span><span id="pr"></span></div>
+  <div id="now"><span class="dot"></span><span id="nowtxt">Waiting to start</span></div>
+  <div id="log"></div></div>
 </section>
 <section id="browse">
  <div class="bar"><span id="broot"></span><select id="acct" onchange="loadFolders()"></select>
@@ -558,11 +660,27 @@ async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})
 let timer;
 async function poll(){
  clearTimeout(timer);const s=await api("/api/status");const p=s.progress;
- $("log").textContent=s.log.join("\n");$("log").scrollTop=1e9;
+ const L=$("log"),atBottom=L.scrollHeight-L.scrollTop-L.clientHeight<40;
+ L.innerHTML="";s.log.forEach(e=>{const d=document.createElement("div");d.className="k-"+e.k;
+  d.innerHTML='<span class="t"></span><span></span>';d.children[0].textContent=e.t;d.children[1].textContent=e.m;L.appendChild(d)});
+ if(atBottom)L.scrollTop=1e9;
  $("go").disabled=s.running;$("stop").style.display=s.running?"":"none";
- $("prog").max=p.total||1;$("prog").value=p.done;
- $("ptext").textContent=s.running?`Folder ${p.folders_done+1}/${p.folders_total}: ${p.folder} – ${p.done}/${p.total} new mails`:"";
- if(s.running)timer=setTimeout(poll,800);}
+ const el=Math.max(s.now-p.started,1),rate=p.done/el,left=p.need_total-p.done;
+ const fmt=n=>n.toLocaleString(),hb=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":n<1073741824?(n/1048576).toFixed(1)+" MB":(n/1073741824).toFixed(2)+" GB";
+ const dur=t=>t<60?Math.round(t)+" s":t<3600?Math.floor(t/60)+" min "+Math.round(t%60)+" s":Math.floor(t/3600)+" h "+Math.round(t%3600/60)+" min";
+ $("t-server").textContent=p.server_total?fmt(p.server_total):"–";
+ $("t-done").textContent=p.need_total?fmt(p.done)+" / "+fmt(p.need_total):(p.phase==="done"?"0 new":"–");
+ $("t-speed").textContent=p.phase==="downloading"&&p.done?rate.toFixed(1)+"/s":"–";
+ $("t-eta").textContent=p.phase==="downloading"&&p.done&&left>0?dur(left/rate):"–";
+ const pct=p.need_total?p.done/p.need_total*100:(p.phase==="done"?100:0);
+ $("pfill").style.width=(p.phase==="scanning"||p.phase==="connecting"?5:pct)+"%";
+ $("pbar").classList.toggle("run",s.running);
+ const ph={idle:"Ready",connecting:"Connecting to server…",scanning:`Counting mails in folder ${p.folders_done+1}/${p.folders_total}…`,
+  downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,done:p.finished?"Backup complete ✓":"Stopped",error:"Failed"}[p.phase]||"";
+ $("pl").textContent=ph;$("pr").textContent=p.need_total?pct.toFixed(1)+"%  ·  "+hb(p.bytes):"";
+ const idle=s.now-p.last_activity,n=$("now");n.className=s.running?"run":(p.phase==="error"?"err":"");
+ $("nowtxt").textContent=s.running?(p.phase==="downloading"&&p.current?p.current:ph)+(idle>8?`   (waiting for server… ${Math.round(idle)} s – still alive, large mails take a moment)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
+ if(s.running)timer=setTimeout(poll,700);}
 async function openBrowse(){
  root=$("root").value.trim();$("broot").textContent=root||"(no drive selected)";
  if(!root)return;
