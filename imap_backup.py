@@ -116,6 +116,67 @@ def save_json(path, data):
         json.dump(data, f)
     os.replace(tmp, path)
 
+RELEASE_URL = "https://github.com/SpyMinerX/IMAP-Download-Backups/releases/latest/download/"
+VIEWER_FILES = ("IMAP-Backup-Windows.exe", "IMAP-Backup-macOS.zip")
+VIEWER_README = """HOW TO READ THESE EMAILS WITHOUT INSTALLING ANYTHING
+====================================================
+This drive holds a backup of your mailbox. Every mail is a normal .eml file
+(attachments included) inside the folders next to this file, so you can also drag
+them into Apple Mail, Thunderbird or Outlook.
+
+To browse the backup like an inbox, use the viewer app stored here:
+  Windows : double-click IMAP-Backup-Windows.exe
+            (if Windows warns, click "More info" -> "Run anyway")
+  Mac     : double-click IMAP-Backup-macOS.zip to unzip it, then open "IMAP Backup"
+Then open the "Browse" tab. The app finds this drive by itself when started from it.
+"""
+
+def ensure_viewer(base):
+    """Keep a copy of the viewer apps (Windows exe + macOS app) on the backup drive."""
+    import urllib.request
+    with open(os.path.join(base, "READ ME - open your emails.txt"), "w", encoding="utf-8") as f:
+        f.write(VIEWER_README)
+    for name in VIEWER_FILES:
+        dest = os.path.join(base, name)
+        if os.path.exists(dest) and time.time() - os.path.getmtime(dest) < 14 * 86400:
+            continue
+        try:
+            req = urllib.request.Request(RELEASE_URL + name, headers={"User-Agent": "imap-backup"})
+            with urllib.request.urlopen(req, timeout=120) as r, open(dest + ".part", "wb") as out:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            os.replace(dest + ".part", dest)
+            JOB.say(f"Saved viewer app {name} on the drive", "ok")
+        except Exception as e:
+            try:
+                os.remove(dest + ".part")
+            except OSError:
+                pass
+            JOB.say(f"Could not save {name} on the drive ({e}) – the mails are still backed up", "warn")
+    # when running as the packaged app, also keep a copy of this very program
+    if getattr(sys, "frozen", False) and sys.platform.startswith("win"):
+        mine = os.path.join(base, "IMAP-Backup-Windows.exe")
+        if not os.path.exists(mine):
+            try:
+                import shutil
+                shutil.copy2(sys.executable, mine)
+            except Exception:
+                pass
+
+def default_root():
+    """If this program is started from a backup drive, return that drive so Browse opens it."""
+    p = os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)
+    for _ in range(8):
+        p, tail = os.path.split(p)
+        if not tail:
+            break
+        if tail == BACKUP_DIR and os.path.isfile(os.path.join(p, tail, "backup.json")):
+            return p
+    return ""
+
 def account_dir(root, host, user):
     return os.path.join(root, BACKUP_DIR, safe_name(f"{user}@{host}"))
 
@@ -179,6 +240,10 @@ def run_backup(p):
         save_json(os.path.join(acc, "account.json"), {
             "host": p["host"], "port": p.get("port"), "user": p["user"], "ssl": p.get("ssl", True)})
         P.update(phase="connecting", started=time.time())
+        try:
+            ensure_viewer(os.path.join(root, BACKUP_DIR))
+        except Exception as e:
+            J.say(f"Viewer files skipped: {e}", "warn")
         J.say(f"Connecting to {p['host']} …")
         sess = {"p": p, "c": connect(p)}
         J.say("Logged in", "ok")
@@ -476,6 +541,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         try:
             g = lambda k: q.get(k, [""])[0]
+            if u.path == "/api/default_root":
+                return self._send(200, {"root": default_root()})
             if u.path == "/api/drives":
                 return self._send(200, list_drives())
             if u.path == "/api/status":
@@ -765,6 +832,7 @@ async function show(file){
  $("body").srcdoc=csp+(m.html?m.body:'<pre style="white-space:pre-wrap;font:14px system-ui">'+esc(m.body)+"</pre>");}
 async function quit(){if(confirm("Quit IMAP Backup? (A running backup will stop.)")){await api("/api/quit",{method:"POST",body:"{}"}).catch(()=>{});document.body.innerHTML='<div class="empty">Closed. You can close this tab.</div>'}}
 loadDrives();
+api("/api/default_root").then(async r=>{if(r.root){await setRoot(r.root);document.querySelector('[data-t=browse]').click()}});
 </script></body></html>
 """
 
