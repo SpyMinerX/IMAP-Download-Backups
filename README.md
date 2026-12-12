@@ -23,6 +23,7 @@ For a native window instead of the browser, first run `pip install pywebview`.
 2. **IMAP account:** server, port, SSL/TLS, username, password. Use an app password for Gmail, iCloud, Outlook, etc.
 3. Press **Start / update backup**. Run it again later on the same drive to update – only new mail is downloaded.
 4. **Browse tab:** read the backup like an inbox.
+5. **Upload tab:** optionally copy the backup into another IMAP account (see below).
 
 ## What you get
 
@@ -40,6 +41,18 @@ For a native window instead of the browser, first run `pip install pywebview`.
 - Opens large folders instantly: mail is loaded lazily as you scroll, and a background index makes search work.
 - HTML mails render with their images (loaded through a local proxy that only fetches public images). Untick **Load images** to block them.
 - Attachments can be downloaded; any mail can be exported as `.eml`.
+
+## Upload (restore / migrate)
+
+The **Upload** tab copies a backup into any other IMAP account, for example after moving to a new provider.
+
+- Choose the backup (drive and account) and which folders to upload.
+- Enter the destination server and login, and a **prefix** (default `Imported`). Everything lands below it, e.g.
+  `Imported/INBOX`, `Imported/Sent`, `Imported/Projects/2019` – subfolders are kept. Existing mail is never touched or deleted.
+- Read, starred, answered and draft flags and the original dates are kept (optional).
+- It is resumable: what was already uploaded to that destination and prefix is remembered on the drive, so a second run only adds the rest.
+  Uploading the same backup to a different account or prefix starts fresh.
+- Some servers reject very large mails; those are logged and skipped, and the rest continues.
 
 ## Downloading well
 

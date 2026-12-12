@@ -92,7 +92,7 @@ class Job:
                          "server_total": 0, "need_total": 0, "done": 0, "bytes": 0,
                          "folder_done": 0, "folder_total": 0, "current": "",
                          "started": 0, "last_activity": 0, "finished": False,
-                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0, "batch_now": 0}
+                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0, "batch_now": 0, "mode": "backup"}
 
     def say(self, msg, kind="info"):
         with self.lock:
@@ -371,6 +371,131 @@ def run_backup(p):
             pass
         secs = max(time.time() - P["started"], 1)
         J.say(f"Finished: {P['done']:,} new mails ({human_bytes(P['bytes'])}) in {int(secs // 60)} min {int(secs % 60)} s", "ok")
+    except Exception as e:
+        if J.stop:
+            P["phase"] = "done"
+            J.say("Stopped by user", "warn")
+        else:
+            P["phase"] = "error"
+            J.say(f"ERROR: {e}", "err")
+    finally:
+        J.running = False
+
+KEEP_FLAGS = {"\\Seen", "\\Flagged", "\\Answered", "\\Draft"}
+
+def parse_prefix(prefix):
+    parts = [x.strip() for x in re.split(r"[/\\.]", prefix or "") if x.strip()]
+    return parts or ["Imported"]
+
+def ensure_folder(c, dest_parts, delim):
+    """CREATE (and subscribe) every level of the destination folder path; existing folders are fine."""
+    for k in range(1, len(dest_parts) + 1):
+        name = delim.join(dest_parts[:k])
+        try:
+            c.create(quote_mailbox(name))
+        except imaplib.IMAP4.error:
+            pass
+        try:
+            c.subscribe(quote_mailbox(name))
+        except imaplib.IMAP4.error:
+            pass
+
+def run_upload(p):
+    """Append the backed-up mails to another IMAP account, below a prefix folder. Never touches existing mail."""
+    J, P = JOB, JOB.progress
+    try:
+        root, account = p["root"], p["account"]
+        accdir = safe_join(root, account)
+        dest = p["dest"]
+        prefix = parse_prefix(p.get("prefix"))
+        keep_flags = p.get("keep_flags", True)
+        P.update(mode="upload", phase="connecting", started=time.time())
+        J.say(f"Connecting to {dest['host']} …")
+        sess = {"p": dest, "c": connect(dest)}
+        J.say("Logged in", "ok")
+        typ, d = sess["c"].list('""', '""')
+        r = parse_list_line(d[0]) if d and d[0] else None
+        delim = (r[1] if r and r[1] else "/")
+        key = f"{dest['user']}@{dest['host']}/{'/'.join(prefix)}"
+        wanted = set(p.get("folders") or [])
+        plans = []
+        P["phase"] = "scanning"
+        for fo in list_folders(root, account):
+            if wanted and fo["path"] not in wanted:
+                continue
+            fdir = safe_join(root, account, *fo["path"].split("/"))
+            files = sorted((f for f in os.listdir(fdir) if f.endswith(".eml")), key=uid_of)
+            if not files:
+                continue
+            up_path = os.path.join(fdir, ".uploaded.json")
+            up = load_json(up_path, {})
+            done_set = set(up.get(key, []))
+            todo = [f for f in files if f not in done_set]
+            P["server_total"] += len(files)
+            P["need_total"] += len(todo)
+            parts = [x.replace(delim, "_") for x in fo["path"].split("/")]
+            plans.append({"rel": fo["path"], "fdir": fdir, "up_path": up_path, "up": up, "done": done_set,
+                          "todo": todo, "dest": prefix + parts, "key": key})
+            J.say(f"{fo['path']}: {len(files):,} mails, {len(todo):,} to upload → {delim.join(prefix + parts)}")
+        J.say(f"Total in backup: {P['server_total']:,} mails · to upload now: {P['need_total']:,}", "ok")
+        P.update(phase="uploading", started=time.time(), folders_total=len(plans))
+        failed = 0
+        for i, pl in enumerate(plans):
+            if J.stop:
+                break
+            P.update(folder=pl["rel"], folders_done=i, folder_done=0, folder_total=len(pl["todo"]))
+            if not pl["todo"]:
+                continue
+            with_retry(sess, f"creating {delim.join(pl['dest'])}", lambda c, pl=pl: ensure_folder(c, pl["dest"], delim))
+            dest_name = delim.join(pl["dest"])
+            fl, known = folder_flags(pl["fdir"])
+            last_save = time.time()
+            for fn in pl["todo"]:
+                if J.stop:
+                    break
+                path = os.path.join(pl["fdir"], fn)
+                with open(path, "rb") as f:
+                    data = f.read()
+                flags = [x for x in fl.get(fn, set()) if x in KEEP_FLAGS] if keep_flags else []
+                fstr = "(" + " ".join(sorted(flags)) + ")" if flags else None
+                when = imaplib.Time2Internaldate(os.path.getmtime(path))
+                try:
+                    typ, d = with_retry(sess, f"uploading {pl['rel']}", lambda c: c.append(quote_mailbox(dest_name), fstr, when, data))
+                except imaplib.IMAP4.error as e:
+                    typ, d = "NO", [str(e)]
+                if typ != "OK":
+                    failed += 1
+                    J.say(f"{pl['rel']}/{fn}: server rejected it ({d[0] if d else typ}) – skipped", "warn")
+                    continue
+                pl["done"].add(fn)
+                try:
+                    h = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(data[:20000])
+                    P["current"] = f"{pl['rel']} › {str(h['subject'] or '(no subject)')[:90]}"
+                except Exception:
+                    P["current"] = f"{pl['rel']} › {fn}"
+                P["done"] += 1
+                P["folder_done"] += 1
+                P["bytes"] += len(data)
+                P["last_activity"] = time.time()
+                if time.time() - last_save > 5:
+                    pl["up"][pl["key"]] = sorted(pl["done"])
+                    save_json(pl["up_path"], pl["up"])
+                    last_save = time.time()
+                if P["done"] >= P["next_log"]:
+                    P["next_log"] = P["done"] + 100
+                    el = max(time.time() - P["started"], 1)
+                    J.say(f"{pl['rel']}: {P['folder_done']:,}/{P['folder_total']:,} · overall {P['done']:,}/{P['need_total']:,} · "
+                          f"{human_bytes(P['bytes'])} · {P['done'] / el:.1f} mails/s")
+            pl["up"][pl["key"]] = sorted(pl["done"])
+            save_json(pl["up_path"], pl["up"])
+            J.say(f"{pl['rel']}: uploaded {P['folder_done']:,} mails", "ok")
+        P.update(folders_done=len(plans), phase="done", finished=not J.stop)
+        try:
+            sess["c"].logout()
+        except Exception:
+            pass
+        J.say(f"Finished: {P['done']:,} mails uploaded ({human_bytes(P['bytes'])})" + (f", {failed} skipped" if failed else ""),
+              "warn" if failed else "ok")
     except Exception as e:
         if J.stop:
             P["phase"] = "done"
@@ -942,6 +1067,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
+            if u.path == "/api/upload/start":
+                if JOB.running:
+                    return self._send(409, {"error": "A job is already running"})
+                d = p.get("dest") or {}
+                for k in ("host", "user", "password"):
+                    if not d.get(k):
+                        return self._send(400, {"error": f"Missing destination {k}"})
+                if not valid_root(p.get("root", "")) or not p.get("account"):
+                    return self._send(400, {"error": "Choose a backup drive and account first"})
+                safe_join(p["root"], p["account"])
+                JOB.running, JOB.stop, JOB.log, JOB.conns = True, False, [], []
+                JOB.reset()
+                threading.Thread(target=run_upload, args=(p,), daemon=True).start()
+                return self._send(200, {"ok": True})
             if u.path == "/api/backup/stop":
                 JOB.stop = True
                 JOB.kill_connections()
@@ -1050,7 +1189,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 </style></head><body>
 <div id="loadbar"></div>
 <header><svg viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#fff" opacity=".18"/><rect x="14" y="10" width="36" height="22" rx="4" fill="#fff"/><path d="M16 13l16 12 16-12" fill="none" stroke="#7b3fe4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 35v8m-5-4l5 5 5-5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><rect x="12" y="47" width="40" height="9" rx="4" fill="#fff"/><circle cx="45" cy="51.5" r="2" fill="#1fb978"/></svg><h1>IMAP Backup</h1>
-<button class="tab on" data-t="backup">Backup</button><button class="tab" data-t="browse">Browse</button><span style="flex:1"></span><span id="about" title="Build information"></span><button class="s" onclick="quit()">Quit</button></header>
+<button class="tab on" data-t="backup">Backup</button><button class="tab" data-t="browse">Browse</button><button class="tab" data-t="upload">Upload</button><span style="flex:1"></span><span id="about" title="Build information"></span><button class="s" onclick="quit()">Quit</button></header>
 <main>
 <section id="backup" class="on">
  <div class="card"><h2><i>1</i>Backup drive</h2>
@@ -1074,8 +1213,8 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
  </div>
  <div class="card" id="prog-card"><h2><i>3</i>Progress</h2>
   <div class="tiles">
-   <div class="tile"><span>On server</span><b id="t-server">–</b></div>
-   <div class="tile"><span>Downloaded</span><b id="t-done">–</b></div>
+   <div class="tile"><span id="l-server">On server</span><b id="t-server">–</b></div>
+   <div class="tile"><span id="l-done">Downloaded</span><b id="t-done">–</b></div>
    <div class="tile"><span>Speed</span><b id="t-speed">–</b></div>
    <div class="tile"><span>Time left</span><b id="t-eta">–</b></div>
   </div>
@@ -1084,6 +1223,26 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <div id="bn" style="font-size:12px;color:var(--mut);margin:-4px 0 10px;min-height:16px"></div>
   <div id="now"><span class="dot"></span><span id="nowtxt">Waiting to start</span></div>
   <div id="log"></div></div>
+</section>
+<section id="upload">
+ <div class="card"><h2><i>1</i>Backup to upload</h2>
+  <div style="font-size:12px;color:var(--mut)">Uses the drive chosen on the Backup tab: <b id="uroot">–</b></div>
+  <label>Account in the backup</label><select id="uacct" onchange="loadUFolders()" style="width:100%;padding:8px;border:1px solid var(--bd);border-radius:8px;font:inherit"></select>
+  <label>Folders to upload <a href="#" onclick="ufAll(true);return false">all</a> · <a href="#" onclick="ufAll(false);return false">none</a></label>
+  <div id="ufolders" style="max-height:230px;overflow:auto;border:1px solid var(--bd);border-radius:8px;padding:6px 10px"></div>
+ </div>
+ <div class="card"><h2><i>2</i>Destination IMAP account</h2>
+  <label>Server</label><input type="text" id="uhost" placeholder="imap.example.com">
+  <div style="display:flex;gap:10px"><div style="flex:1"><label>Port</label><input type="number" id="uport" value="993"></div>
+  <div style="flex:1"><label>&nbsp;</label><label style="margin:9px 0;color:var(--tx)"><input type="checkbox" id="ussl" checked onchange="uport.value=ussl.checked?993:143"> SSL/TLS</label></div></div>
+  <label>Username</label><input type="text" id="uuser" autocomplete="off">
+  <label>Password (use an app password where required)</label><input type="password" id="upassword" autocomplete="off">
+  <label>Put everything in this folder (prefix)</label><input type="text" id="uprefix" value="Imported">
+  <div style="font-size:11px;color:var(--mut);margin-top:3px">e.g. <b>Imported</b> → <b>Imported/INBOX</b>, <b>Imported/Sent</b> … Existing mail is never touched or deleted.</div>
+  <label style="color:var(--tx)"><input type="checkbox" id="ukeep" checked> Keep read / starred / answered flags</label>
+  <button class="p" id="ugo" onclick="startUpload()">⬆ Start upload</button>
+  <button class="s" onclick="stopJob()" style="margin-left:8px">Stop</button>
+ </div>
 </section>
 <section id="browse">
  <div class="bar"><span id="broot"></span><select id="acct" onchange="loadFolders()"></select>
@@ -1107,7 +1266,9 @@ if(localStorage.remote==="0")document.addEventListener("DOMContentLoaded",()=>{$
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("on",x===b));
  document.querySelectorAll("section").forEach(s=>s.classList.toggle("on",s.id===b.dataset.t));
- if(b.dataset.t==="browse")openBrowse();});
+ if(b.dataset.t==="browse")openBrowse();
+ if(b.dataset.t==="upload")openUpload();
+ if(b.dataset.t==="backup"||b.dataset.t==="upload")document.getElementById(b.dataset.t).appendChild($("prog-card"));});
 async function loadDrives(){
  const d=await api("/api/drives");$("drives").innerHTML="";
  d.forEach(x=>{const e=document.createElement("div");e.className="drive"+(x.path===root?" sel":"");
@@ -1133,23 +1294,25 @@ async function poll(){
  L.innerHTML="";s.log.forEach(e=>{const d=document.createElement("div");d.className="k-"+e.k;
   d.innerHTML='<span class="t"></span><span></span>';d.children[0].textContent=e.t;d.children[1].textContent=e.m;L.appendChild(d)});
  if(atBottom)L.scrollTop=1e9;
- $("go").disabled=s.running;$("stop").style.display=s.running?"":"none";
+ $("go").disabled=s.running;$("ugo").disabled=s.running;$("stop").style.display=s.running?"":"none";
  const el=Math.max(s.now-p.started,1),rate=p.done/el,left=p.need_total-p.done;
  const fmt=n=>n.toLocaleString(),hb=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":n<1073741824?(n/1048576).toFixed(1)+" MB":(n/1073741824).toFixed(2)+" GB";
  const dur=t=>t<60?Math.round(t)+" s":t<3600?Math.floor(t/60)+" min "+Math.round(t%60)+" s":Math.floor(t/3600)+" h "+Math.round(t%3600/60)+" min";
+ const up=p.mode==="upload";$("l-server").textContent=up?"In backup":"On server";$("l-done").textContent=up?"Uploaded":"Downloaded";
  $("t-server").textContent=p.server_total?fmt(p.server_total):"–";
  $("t-done").textContent=p.need_total?fmt(p.done)+" / "+fmt(p.need_total):(p.phase==="done"?"0 new":"–");
- $("t-speed").textContent=p.phase==="downloading"&&p.done?rate.toFixed(1)+"/s":"–";
- $("t-eta").textContent=p.phase==="downloading"&&p.done&&left>0?dur(left/rate):"–";
+ $("t-speed").textContent=(p.phase==="downloading"||p.phase==="uploading")&&p.done?rate.toFixed(1)+"/s":"–";
+ $("t-eta").textContent=(p.phase==="downloading"||p.phase==="uploading")&&p.done&&left>0?dur(left/rate):"–";
  const pct=p.need_total?p.done/p.need_total*100:(p.phase==="done"?100:0);
  $("pfill").style.width=(p.phase==="scanning"||p.phase==="connecting"?5:pct)+"%";
  $("pbar").classList.toggle("run",s.running);
  const ph={idle:"Ready",connecting:"Connecting to server…",scanning:`Counting mails in folder ${p.folders_done+1}/${p.folders_total}…`,
-  downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,done:p.finished?"Backup complete ✓":"Stopped",error:"Failed"}[p.phase]||"";
+  downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,uploading:`Uploading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,
+  done:p.finished?(up?"Upload complete ✓":"Backup complete ✓"):"Stopped",error:"Failed"}[p.phase]||"";
  $("pl").textContent=ph;$("pr").textContent=p.need_total?pct.toFixed(1)+"%  ·  "+hb(p.bytes):"";
  const tt=p.t_server+p.t_disk;$("bn").textContent=p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing to drive ${Math.round(p.t_disk/tt*100)}%`+(p.batch_now?` · ${p.batch_now} mails/request`:""):"";
  const idle=s.now-p.last_activity,n=$("now");n.className=s.running?"run":(p.phase==="error"?"err":"");
- $("nowtxt").textContent=s.running?(p.phase==="downloading"&&p.current?p.current:ph)+(p.phase==="downloading"?`   ·   ${hb(p.recv)} received`:"")+(idle>8?`   (no data for ${Math.round(idle)} s – server is slow or busy, still waiting)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
+ $("nowtxt").textContent=s.running?((p.phase==="downloading"||p.phase==="uploading")&&p.current?p.current:ph)+(p.phase==="downloading"?`   ·   ${hb(p.recv)} received`:p.phase==="uploading"?`   ·   ${hb(p.bytes)} sent`:"")+(idle>8?`   (no data for ${Math.round(idle)} s – server is slow or busy, still waiting)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
  if(s.running)timer=setTimeout(poll,700);}
 async function openBrowse(){
  root=$("root").value.trim();$("broot").textContent=root||"(no drive selected)";
@@ -1216,6 +1379,22 @@ async function show(file){
   d.querySelectorAll("img").forEach(i=>i.addEventListener("load",fit));
   try{new ResizeObserver(fit).observe(d.body)}catch(e){}};
  fr.srcdoc=csp+(m.html?m.body:'<pre style="white-space:pre-wrap;font:14px system-ui">'+esc(m.body)+"</pre>");}
+async function openUpload(){
+ root=$("root").value.trim();$("uroot").textContent=root||"(none – pick a drive on the Backup tab)";
+ if(!root)return;const a=await api("/api/accounts?"+qs({root}));
+ $("uacct").innerHTML="";a.forEach(x=>{const o=document.createElement("option");o.value=x.dir;o.textContent=x.user+"@"+x.host;$("uacct").appendChild(o)});
+ if(a.length)loadUFolders();else $("ufolders").textContent="No backup on this drive";}
+async function loadUFolders(){
+ const f=await api("/api/folders?"+qs({root,account:$("uacct").value}));$("ufolders").innerHTML="";
+ f.filter(x=>x.count).forEach(x=>{const l=document.createElement("label");l.style.cssText="margin:3px 0;color:var(--tx);display:flex;gap:6px";
+  l.innerHTML='<input type="checkbox" checked><span></span>';l.children[0].value=x.path;l.children[1].textContent=x.path+" ("+x.count.toLocaleString()+")";$("ufolders").appendChild(l)});}
+function ufAll(v){$("ufolders").querySelectorAll("input").forEach(i=>i.checked=v)}
+async function startUpload(){
+ const folders=[...$("ufolders").querySelectorAll("input:checked")].map(i=>i.value);
+ if(!folders.length)return alert("Select at least one folder");
+ try{await api("/api/upload/start",{method:"POST",body:JSON.stringify({root,account:$("uacct").value,folders,prefix:$("uprefix").value.trim()||"Imported",
+  keep_flags:$("ukeep").checked,dest:{host:$("uhost").value.trim(),port:+$("uport").value,ssl:$("ussl").checked,user:$("uuser").value.trim(),password:$("upassword").value}})});poll();}
+ catch(e){alert(e.message)}}
 async function quit(){if(confirm("Quit IMAP Backup? (A running backup will stop.)")){await api("/api/quit",{method:"POST",body:"{}"}).catch(()=>{});document.body.innerHTML='<div class="empty">Closed. You can close this tab.</div>'}}
 api("/api/about",{},true).then(a=>{$("about").textContent=`${a.version.startsWith("v")?a.version:"build "+a.version} · ${a.kind} · ${a.arch} · ${a.window}`});
 loadDrives();
