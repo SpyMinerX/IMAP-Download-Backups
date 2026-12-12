@@ -78,7 +78,7 @@ class Job:
                          "server_total": 0, "need_total": 0, "done": 0, "bytes": 0,
                          "folder_done": 0, "folder_total": 0, "current": "",
                          "started": 0, "last_activity": 0, "finished": False,
-                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0}
+                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0, "batch_now": 0}
 
     def say(self, msg, kind="info"):
         with self.lock:
@@ -299,7 +299,9 @@ def run_backup(p):
         except Exception as e:
             J.say(f"Viewer files skipped: {e}", "warn")
         J.say(f"Connecting to {p['host']} …")
-        sess = {"p": p, "c": connect(p)}
+        sess = {"p": p, "c": connect(p), "tuner": Tuner(p.get("batch"))}
+        if not sess["tuner"].fixed:
+            J.say("Auto-tuning the request size for the fastest download")
         J.say("Logged in", "ok")
         typ, data = sess["c"].list()
         folders = []
@@ -367,27 +369,95 @@ def run_backup(p):
 
 PLOCK = threading.Lock()
 
+class Tuner:
+    """Finds the fastest mails-per-request by measuring real throughput (bytes/s) and hill-climbing."""
+    LADDER = [5, 10, 25, 50, 100, 200]
+    PROBES = 3          # requests measured per size
+    GAIN = 1.08         # a bigger size must be >8% faster to win (prefer the steadier smaller one)
+    RECHECK = 120       # requests between re-checks once locked
+
+    def __init__(self, fixed=0):
+        self.fixed = max(0, min(200, int(fixed or 0)))
+        self.i, self.samples, self.best, self.locked = 1, [], None, False
+        self.first, self.since, self.rate = True, 0, 0.0
+        self.lock = threading.Lock()
+
+    def next_size(self):
+        with self.lock:
+            if self.first:          # tiny first request = quick visible progress
+                self.first = False
+                return min(5, self.fixed or 5)
+            return self.fixed or self.LADDER[self.i]
+
+    def record(self, planned, nbytes, secs):
+        if self.fixed or secs <= 0 or nbytes <= 0:
+            return
+        with self.lock:
+            if planned != self.LADDER[self.i]:
+                return              # in-flight request from an earlier size
+            self.samples.append(nbytes / secs)
+            if self.locked:
+                self.since += 1
+                if self.since >= self.RECHECK and len(self.samples) >= self.PROBES:
+                    self.rate = sorted(self.samples)[len(self.samples) // 2]
+                    self.best, self.locked, self.since, self.samples = (self.rate, self.i), False, 0, []
+                    if self.i + 1 < len(self.LADDER):
+                        self.i += 1
+                    else:
+                        self.locked = True
+                self.samples = self.samples[-self.PROBES:]
+                P = JOB.progress
+                P["batch_now"] = self.LADDER[self.i]
+                return
+            if len(self.samples) < self.PROBES:
+                return
+            rate = sorted(self.samples)[len(self.samples) // 2]
+            self.samples = []
+            if self.best is None or rate > self.best[0] * self.GAIN:
+                self.best = (rate, self.i)
+                if self.i + 1 < len(self.LADDER):
+                    JOB.say(f"Auto-tune: {self.LADDER[self.i]} mails/request → {human_bytes(rate)}/s, trying {self.LADDER[self.i + 1]}")
+                    self.i += 1
+                else:
+                    self.locked = True
+                    JOB.say(f"Auto-tune: using {self.LADDER[self.i]} mails/request ({human_bytes(rate)}/s)", "ok")
+            else:
+                JOB.say(f"Auto-tune: {self.LADDER[self.i]} mails/request → {human_bytes(rate)}/s (not faster); "
+                        f"using {self.LADDER[self.best[1]]}", "ok")
+                self.i, self.locked, self.since, self.rate = self.best[1], True, 0, self.best[0]
+            JOB.progress["batch_now"] = self.LADDER[self.i]
+
 def download_folder(sess, pl):
     """Download a folder's new mails over several IMAP connections in parallel."""
-    import queue
     J, P = JOB, JOB.progress
     name, fdir, state = pl["name"], pl["fdir"], pl["state"]
-    per_req = max(1, min(200, int(sess["p"].get("batch") or BATCH)))
-    batches, cur, cur_b = [], [], 0
-    for u in pl["todo"]:
-        sz = pl.get("sizes", {}).get(u, 0)
-        if cur and (len(cur) >= (per_req if batches else min(5, per_req)) or cur_b + sz > BATCH_BYTES):   # tiny first request = quick feedback
-            batches.append(cur)
-            cur, cur_b = [], 0
-        cur.append(u)
-        cur_b += sz
-    if cur:
-        batches.append(cur)
+    tuner, todo, sizes = sess["tuner"], pl["todo"], pl.get("sizes", {})
+    pos, requeue = [0], []
+
+    def get_batch():
+        """Next request: handed-back mails first, then the next tuner-sized slice (capped by bytes)."""
+        with PLOCK:
+            if requeue:
+                return requeue.pop()
+            if pos[0] >= len(todo):
+                return None
+            n = tuner.next_size()
+            batch, nb = [], 0
+            while pos[0] < len(todo) and len(batch) < n:
+                sz = sizes.get(todo[pos[0]], 0)
+                if batch and nb + sz > BATCH_BYTES:
+                    break
+                batch.append(todo[pos[0]])
+                nb += sz
+                pos[0] += 1
+            return batch, n
+
+    def has_work():
+        with PLOCK:
+            return bool(requeue) or pos[0] < len(todo)
+
     want = max(1, min(8, int(sess["p"].get("workers") or 4)))
-    n_workers = min(want, len(batches))
-    q = queue.Queue()
-    for bt in batches:
-        q.put(bt)
+    n_workers = max(1, min(want, len(todo) // 5))
     errors, extra = [], []
     last_save = [time.time()]
 
@@ -401,10 +471,10 @@ def download_folder(sess, pl):
                 J.say(f"Server refused connection #{idx + 1} ({e}) – continuing with fewer connections", "warn")
                 return
         while not J.stop and not errors:
-            try:
-                batch = q.get_nowait()
-            except queue.Empty:
+            got = get_batch()
+            if got is None:
                 return
+            batch, planned = got if isinstance(got, tuple) else (got, 0)
 
             def fetch(c, batch=batch):
                 if ws.get("sel") != (c, name):   # (re)select on first use and after any reconnect
@@ -418,7 +488,8 @@ def download_folder(sess, pl):
                     raise RuntimeError(f"fetch failed in {name}: {d}")
             except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
                 if idx and not J.stop:   # an extra connection stalled: hand the batch back, keep the others going
-                    q.put(batch)
+                    with PLOCK:
+                        requeue.append(batch)
                     J.say(f"Server stalled connection #{idx + 1} – dropping it, continuing with fewer connections", "warn")
                     return
                 errors.append(e)
@@ -427,6 +498,7 @@ def download_folder(sess, pl):
                 errors.append(e)
                 return
             t1 = time.time()
+            tuner.record(planned, sum(len(it[1]) for it in d if isinstance(it, tuple)), t1 - t0)
             got, written = set(), []
             for item in d:
                 if not isinstance(item, tuple):
@@ -487,7 +559,7 @@ def download_folder(sess, pl):
         t.start()
     for t in threads:
         t.join()
-    while not q.empty() and not J.stop and not errors:   # batches handed back by dropped connections
+    while has_work() and not J.stop and not errors:   # batches handed back by dropped connections
         t = threading.Thread(target=worker, args=(0,), daemon=True)
         t.start()
         t.join()
@@ -966,7 +1038,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <div style="display:flex;gap:10px"><div style="flex:1"><label>Port</label><input type="number" id="port" value="993"></div>
   <div style="flex:1"><label>&nbsp;</label><label style="margin:9px 0;color:var(--tx)"><input type="checkbox" id="ssl" checked onchange="port.value=ssl.checked?993:143"> SSL/TLS</label></div></div>
   <label>Parallel connections (1–8) – more = faster if the server is the bottleneck</label><input type="number" id="workers" value="4" min="1" max="8">
-  <label>Mails per request (1–200) – smaller = steadier progress on slow servers, larger = faster on fast ones</label><input type="number" id="batch" value="25" min="1" max="200">
+  <label>Mails per request – leave empty for automatic (finds the fastest size itself)</label><input type="number" id="batch" placeholder="Auto" min="1" max="200">
   <label>Username</label><input type="text" id="user" autocomplete="off">
   <label>Password (use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
   <label style="margin:8px 0 0;color:var(--tx)"><input type="checkbox" id="savepw"> Remember password on this drive</label>
@@ -1025,7 +1097,7 @@ async function setRoot(p){
 $("root").onchange=()=>setRoot($("root").value.trim());
 async function start(){
  try{await api("/api/backup/start",{method:"POST",body:JSON.stringify({root:$("root").value.trim(),host:$("host").value.trim(),
-  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4,batch:+$("batch").value||25})});poll();}
+  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4,batch:+$("batch").value||0})});poll();}
  catch(e){alert(e.message)}}
 async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})}
 let timer;
@@ -1049,7 +1121,7 @@ async function poll(){
  const ph={idle:"Ready",connecting:"Connecting to server…",scanning:`Counting mails in folder ${p.folders_done+1}/${p.folders_total}…`,
   downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,done:p.finished?"Backup complete ✓":"Stopped",error:"Failed"}[p.phase]||"";
  $("pl").textContent=ph;$("pr").textContent=p.need_total?pct.toFixed(1)+"%  ·  "+hb(p.bytes):"";
- const tt=p.t_server+p.t_disk;$("bn").textContent=p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing to drive ${Math.round(p.t_disk/tt*100)}%`:"";
+ const tt=p.t_server+p.t_disk;$("bn").textContent=p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing to drive ${Math.round(p.t_disk/tt*100)}%`+(p.batch_now?` · ${p.batch_now} mails/request`:""):"";
  const idle=s.now-p.last_activity,n=$("now");n.className=s.running?"run":(p.phase==="error"?"err":"");
  $("nowtxt").textContent=s.running?(p.phase==="downloading"&&p.current?p.current:ph)+(p.phase==="downloading"?`   ·   ${hb(p.recv)} received`:"")+(idle>8?`   (no data for ${Math.round(idle)} s – server is slow or busy, still waiting)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
  if(s.running)timer=setTimeout(poll,700);}
