@@ -631,7 +631,51 @@ def attachments_of(msg):
     return [p for p in msg.walk() if not p.is_multipart()
             and (p.get_filename() or p.get_content_disposition() == "attachment")]
 
-def read_message(root, account, folder, fname):
+import ipaddress, urllib.request, urllib.error
+
+def _public_host(host):
+    """True only if every address the host resolves to is a normal public internet address."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    for i in infos:
+        ip = ipaddress.ip_address(i[4][0].split("%")[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False
+    return bool(infos)
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        p = urlparse(newurl)
+        if p.scheme not in ("http", "https") or not _public_host(p.hostname or ""):
+            raise urllib.error.URLError("blocked redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def fetch_remote_image(url):
+    """Fetch a remote image for an email on behalf of the viewer (public hosts only, images only)."""
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not _public_host(p.hostname or ""):
+        raise ValueError("blocked")
+    opener = urllib.request.build_opener(_SafeRedirect, urllib.request.HTTPSHandler(context=tls_context()))
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (IMAP-Backup viewer)", "Accept": "image/*,*/*;q=0.5"})
+    with opener.open(req, timeout=15) as r:
+        ctype = r.headers.get_content_type()
+        data = r.read(15 * 1024 * 1024 + 1)
+    if not ctype.startswith("image/") or len(data) > 15 * 1024 * 1024:
+        raise ValueError("not an image")
+    return ctype, data
+
+_URL_ATTR = re.compile(r"""(?i)(\b(?:src|background)\s*=\s*["']?)(https?://[^"'\s>]+)""")
+_URL_CSS = re.compile(r"""(?i)url\(\s*["']?(https?://[^)"']+)["']?\s*\)""")
+
+def proxy_remote_images(text):
+    """Point remote images at the viewer's own image proxy so they load (inside the CSP)."""
+    px = lambda u: f"/api/img?token={TOKEN}&u={quote(html.unescape(u), safe='')}"
+    text = _URL_ATTR.sub(lambda m: m.group(1) + px(m.group(2)), text)
+    return _URL_CSS.sub(lambda m: f"url({px(m.group(1))})", text)  # unquoted: safe inside style="..." too
+
+def read_message(root, account, folder, fname, remote=False):
     fdir = safe_join(root, account, *folder.split("/"))
     path = safe_join(root, account, *folder.split("/"), os.path.basename(fname))
     with open(path, "rb") as f:
@@ -651,6 +695,8 @@ def read_message(root, account, folder, fname):
                 data = p.get_payload(decode=True) or b""
                 uri = f"data:{p.get_content_type()};base64,{base64.b64encode(data).decode()}"
                 text = text.replace("cid:" + cid.strip("<>"), uri)
+    if is_html and remote:
+        text = proxy_remote_images(text)
     atts = [{"i": i, "name": p.get_filename() or f"attachment-{i}", "type": p.get_content_type(),
              "size": len(p.get_payload(decode=True) or b"")} for i, p in enumerate(attachments_of(msg))]
     return {"subject": str(msg["subject"] or "(no subject)"), "from": str(msg["from"] or ""),
@@ -707,6 +753,12 @@ class Handler(BaseHTTPRequestHandler):
                 with JOB.lock:
                     return self._send(200, {"running": JOB.running, "log": JOB.log, "now": time.time(),
                                             "progress": JOB.progress})
+            if u.path == "/api/img":
+                try:
+                    ctype, data = fetch_remote_image(g("u"))
+                except Exception:
+                    return self._send(404, b"", "image/gif")
+                return self._send(200, data, ctype, {"Cache-Control": "private, max-age=3600"})
             root = g("root")
             if u.path == "/api/accounts":
                 if not valid_root(root):
@@ -743,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
                 fdir = safe_join(root, g("account"), *g("folder").split("/"))
                 return self._send(200, dict(INDEXERS.get(fdir, {"done": 0, "total": 0, "running": False})))
             if u.path == "/api/message":
-                return self._send(200, read_message(root, g("account"), g("folder"), g("file")))
+                return self._send(200, read_message(root, g("account"), g("folder"), g("file"), g("remote") == "1"))
             if u.path == "/api/attachment":
                 name, ctype, data = read_attachment(root, g("account"), g("folder"), g("file"), int(g("i")))
                 return self._send(200, data, "application/octet-stream",
@@ -874,7 +926,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 #atts{padding:10px 20px;display:flex;gap:8px;flex-wrap:wrap}
 #atts a{background:#eceefa;padding:5px 12px;border-radius:16px;color:var(--tx);text-decoration:none;font-size:13px}
 #atts a:hover{background:#dfe2fa}
-#body{flex:1;border:0;width:100%;min-height:300px}
+#body{flex:none;border:0;width:100%;min-height:300px;background:#fff}
 .empty{color:#9aa0b8;padding:34px;text-align:center}
 </style></head><body>
 <div id="loadbar"></div>
@@ -916,6 +968,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 <section id="browse">
  <div class="bar"><span id="broot"></span><select id="acct" onchange="loadFolders()"></select>
   <input id="q" type="search" placeholder="Search subject / from / to" oninput="debounce()" style="flex:1;max-width:340px">
+  <label style="margin:0;color:var(--tx);white-space:nowrap"><input type="checkbox" id="remote" checked onchange="localStorage.remote=this.checked?1:0;cur&&show(cur)"> Load images</label>
   <select id="flt" onchange="offset=0;loadMessages(true)"><option value="">All mail</option><option value="unread">Unread</option><option value="starred">★ Starred</option></select></div>
  <div id="idxrow"><span id="idxtxt"></span><div class="pbar run"><div id="idxfill"></div></div></div>
  <div class="panes"><div id="folders"></div><div id="list"></div>
@@ -930,6 +983,7 @@ const api=(p,o={},quiet=false)=>{if(!quiet){pending++;lb()}
  return fetch(p,{...o,headers:{"X-Token":TOKEN,"Content-Type":"application/json"}}).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}).finally(()=>{if(!quiet){pending--;lb()}})};
 const qs=o=>new URLSearchParams(o).toString();
 let root="",folder="",cur=null,offset=0;
+if(localStorage.remote==="0")document.addEventListener("DOMContentLoaded",()=>{$("remote").checked=false});
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
  document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("on",x===b));
  document.querySelectorAll("section").forEach(s=>s.classList.toggle("on",s.id===b.dataset.t));
@@ -1027,8 +1081,8 @@ function trackIndex(st){
 let pendingSearch=false;
 async function show(file){
  $("view").innerHTML='<div class="skel" style="height:90px"></div><div class="skel" style="height:40px"></div><div class="skel" style="height:300px"></div>';
- const m=await api("/api/message?"+qs({root,account:$("acct").value,folder,file}));
- const v=$("view");v.innerHTML='<div id="hdr"><h3></h3><div id="h1"></div><div id="h2"></div><div id="h3"></div></div><div id="atts"></div><iframe id="body" sandbox></iframe>';
+ cur=file;const m=await api("/api/message?"+qs({root,account:$("acct").value,folder,file,remote:$("remote").checked?1:0}));
+ const v=$("view");v.innerHTML='<div id="hdr"><h3></h3><div id="h1"></div><div id="h2"></div><div id="h3"></div></div><div id="atts"></div><iframe id="body" sandbox="allow-same-origin" scrolling="no"></iframe>';
  v.querySelector("h3").textContent=m.subject;
  $("h1").textContent="From: "+m.from;$("h2").textContent="To: "+m.to+(m.cc?"   Cc: "+m.cc:"");$("h3").textContent=m.date;
  const base=qs({token:TOKEN,root,account:$("acct").value,folder,file});
@@ -1036,8 +1090,12 @@ async function show(file){
   l.textContent="📎 "+a.name+" ("+Math.ceil(a.size/1024)+" KB)";$("atts").appendChild(l)});
  const e=document.createElement("a");e.href="/api/eml?"+base;e.textContent="⬇ .eml";$("atts").appendChild(e);
  const esc=t=>t.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
- const csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'"><base target="_blank">';
- $("body").srcdoc=csp+(m.html?m.body:'<pre style="white-space:pre-wrap;font:14px system-ui">'+esc(m.body)+"</pre>");}
+ const csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src \'self\' data:; style-src \'unsafe-inline\'; font-src data:"><base target="_blank"><style>body{margin:12px;font:14px -apple-system,Segoe UI,system-ui,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>';
+ const fr=$("body");fr.onload=()=>{const d=fr.contentDocument;if(!d)return;
+  const fit=()=>{fr.style.height=Math.max(300,d.documentElement.scrollHeight+8)+"px"};fit();
+  d.querySelectorAll("img").forEach(i=>i.addEventListener("load",fit));
+  try{new ResizeObserver(fit).observe(d.body)}catch(e){}};
+ fr.srcdoc=csp+(m.html?m.body:'<pre style="white-space:pre-wrap;font:14px system-ui">'+esc(m.body)+"</pre>");}
 async function quit(){if(confirm("Quit IMAP Backup? (A running backup will stop.)")){await api("/api/quit",{method:"POST",body:"{}"}).catch(()=>{});document.body.innerHTML='<div class="empty">Closed. You can close this tab.</div>'}}
 loadDrives();
 api("/api/default_root").then(async r=>{if(r.root){await setRoot(r.root);document.querySelector('[data-t=browse]').click()}});
