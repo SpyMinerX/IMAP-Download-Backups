@@ -61,7 +61,17 @@ class Job:
         self.running = False
         self.log = []
         self.stop = False
+        self.conns = []
         self.reset()
+
+    def kill_connections(self):
+        """Unblock any thread waiting on the server (used by Stop)."""
+        for c in list(self.conns):
+            try:
+                c.socket().shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        self.conns = []
 
     def reset(self):
         self.progress = {"phase": "idle", "folder": "", "folders_done": 0, "folders_total": 0,
@@ -77,8 +87,10 @@ class Job:
         self.progress["last_activity"] = time.time()
 
 JOB = Job()
-BATCH = 25
+BATCH = 25                 # max mails per request
+BATCH_BYTES = 12 * 1024 * 1024   # ...and max bytes per request, so big attachments don't stall a request
 RETRIES = 6
+STALL_TIMEOUT = 60         # seconds without any data before a connection counts as stalled
 
 def parse_list_line(line):
     if isinstance(line, bytes):
@@ -98,9 +110,10 @@ def quote_mailbox(name):
 def connect(p):
     port = int(p.get("port") or (993 if p.get("ssl", True) else 143))
     if p.get("ssl", True):
-        c = imaplib.IMAP4_SSL(p["host"], port, timeout=90)
+        c = imaplib.IMAP4_SSL(p["host"], port, timeout=STALL_TIMEOUT)
     else:
-        c = imaplib.IMAP4(p["host"], port, timeout=90)
+        c = imaplib.IMAP4(p["host"], port, timeout=STALL_TIMEOUT)
+    JOB.conns.append(c)
     c.login(p["user"], p["password"])
     return c
 
@@ -210,10 +223,11 @@ def select_folder(c, name):
 
 def fetch_flags(c):
     """{uid: [flags]} for every mail in the selected folder (one cheap command)."""
-    typ, d = c.uid("FETCH", "1:*", "(UID FLAGS)")
+    typ, d = c.uid("FETCH", "1:*", "(UID FLAGS RFC822.SIZE)")
     out = {}
     if typ != "OK":
-        return out
+        return out, {}
+    sizes = {}
     for item in d:
         raw = item[0] if isinstance(item, tuple) else item
         if not isinstance(raw, bytes):
@@ -221,16 +235,21 @@ def fetch_flags(c):
         m = re.search(rb"UID (\d+)", raw)
         if m:
             out[int(m.group(1))] = [f.decode("utf-8", "replace") for f in imaplib.ParseFlags(raw)]
-    return out
+            sz = re.search(rb"RFC822\.SIZE (\d+)", raw)
+            if sz:
+                sizes[int(m.group(1))] = int(sz.group(1))
+    return out, sizes
 
-def with_retry(sess, what, fn):
+def with_retry(sess, what, fn, retries=RETRIES):
     """Run fn(connection); on network trouble reconnect and try again."""
-    for attempt in range(1, RETRIES + 1):
+    for attempt in range(1, retries + 1):
         try:
             return fn(sess["c"])
         except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
-            JOB.say(f"Connection problem while {what} ({e}). Reconnecting – attempt {attempt}/{RETRIES} …", "warn")
-            if attempt == RETRIES:
+            if JOB.stop:
+                raise
+            JOB.say(f"Connection problem while {what} ({e}). Reconnecting – attempt {attempt}/{retries} …", "warn")
+            if attempt == retries:
                 raise
             time.sleep(min(2 * attempt, 10))
             try:
@@ -284,8 +303,8 @@ def run_backup(p):
             state = load_json(state_path, {"uidvalidity": None, "uids": []})
             def scan(c):
                 uv_, uids_ = select_folder(c, name)
-                return uv_, uids_, (fetch_flags(c) if uids_ else {})
-            uv, uids, flags = with_retry(sess, f"scanning {name}", scan)
+                return (uv_, uids_) + (fetch_flags(c) if uids_ else ({}, {}))
+            uv, uids, flags, sizes = with_retry(sess, f"scanning {name}", scan)
             if state["uidvalidity"] not in (None, uv):
                 J.say(f"{name}: server renumbered mails (UIDVALIDITY changed) – re-checking everything", "warn")
                 state["uids"] = []
@@ -298,7 +317,7 @@ def run_backup(p):
             P["need_total"] += len(todo)
             J.say(f"{name}: {len(uids):,} mails on server, {len(todo):,} to download")
             plans.append({"name": name, "fdir": fdir, "state_path": state_path, "state": state,
-                          "todo": todo, "total": len(uids)})
+                          "todo": todo, "total": len(uids), "sizes": sizes})
 
         J.say(f"Total on server: {P['server_total']:,} mails · to download now: {P['need_total']:,}", "ok")
         P.update(phase="downloading", started=time.time())
@@ -317,8 +336,12 @@ def run_backup(p):
         secs = max(time.time() - P["started"], 1)
         J.say(f"Finished: {P['done']:,} new mails ({human_bytes(P['bytes'])}) in {int(secs // 60)} min {int(secs % 60)} s", "ok")
     except Exception as e:
-        P["phase"] = "error"
-        J.say(f"ERROR: {e}", "err")
+        if J.stop:
+            P["phase"] = "done"
+            J.say("Stopped by user", "warn")
+        else:
+            P["phase"] = "error"
+            J.say(f"ERROR: {e}", "err")
     finally:
         J.running = False
 
@@ -329,7 +352,16 @@ def download_folder(sess, pl):
     import queue
     J, P = JOB, JOB.progress
     name, fdir, state = pl["name"], pl["fdir"], pl["state"]
-    batches = [pl["todo"][k:k + BATCH] for k in range(0, len(pl["todo"]), BATCH)]
+    batches, cur, cur_b = [], [], 0
+    for u in pl["todo"]:
+        sz = pl.get("sizes", {}).get(u, 0)
+        if cur and (len(cur) >= BATCH or cur_b + sz > BATCH_BYTES):
+            batches.append(cur)
+            cur, cur_b = [], 0
+        cur.append(u)
+        cur_b += sz
+    if cur:
+        batches.append(cur)
     want = max(1, min(8, int(sess["p"].get("workers") or 4)))
     n_workers = min(want, len(batches))
     q = queue.Queue()
@@ -360,9 +392,16 @@ def download_folder(sess, pl):
                 return c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
             t0 = time.time()
             try:
-                typ, d = with_retry(ws, f"downloading {name}", fetch)
+                typ, d = with_retry(ws, f"downloading {name}", fetch, RETRIES if idx == 0 else 1)
                 if typ != "OK":
                     raise RuntimeError(f"fetch failed in {name}: {d}")
+            except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
+                if idx and not J.stop:   # an extra connection stalled: hand the batch back, keep the others going
+                    q.put(batch)
+                    J.say(f"Server stalled connection #{idx + 1} – dropping it, continuing with fewer connections", "warn")
+                    return
+                errors.append(e)
+                return
             except Exception as e:
                 errors.append(e)
                 return
@@ -426,6 +465,10 @@ def download_folder(sess, pl):
     for t in threads:
         t.start()
     for t in threads:
+        t.join()
+    while not q.empty() and not J.stop and not errors:   # batches handed back by dropped connections
+        t = threading.Thread(target=worker, args=(0,), daemon=True)
+        t.start()
         t.join()
     for ws in extra:
         try:
@@ -730,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("root", "host", "user", "password"):
                     if not p.get(k):
                         return self._send(400, {"error": f"Missing {k}"})
-                JOB.running, JOB.stop, JOB.log = True, False, []
+                JOB.running, JOB.stop, JOB.log, JOB.conns = True, False, [], []
                 JOB.reset()
                 threading.Thread(target=run_backup, args=(p,), daemon=True).start()
                 return self._send(200, {"ok": True})
@@ -740,6 +783,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if u.path == "/api/backup/stop":
                 JOB.stop = True
+                JOB.kill_connections()
                 return self._send(200, {"ok": True})
             self._send(404, {"error": "not found"})
         except Exception as e:
