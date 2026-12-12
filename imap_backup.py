@@ -250,7 +250,9 @@ def run_backup(p):
         os.makedirs(acc, exist_ok=True)
         save_json(os.path.join(root, BACKUP_DIR, "backup.json"), {"app": "imap-backup", "version": 1})
         save_json(os.path.join(acc, "account.json"), {
-            "host": p["host"], "port": p.get("port"), "user": p["user"], "ssl": p.get("ssl", True)})
+            "host": p["host"], "port": p.get("port"), "user": p["user"], "ssl": p.get("ssl", True),
+            # plain text on purpose (user choice); only written when "remember password" is ticked
+            **({"password": p["password"]} if p.get("save_password") else {})})
         P.update(phase="connecting", started=time.time())
         try:
             ensure_viewer(os.path.join(root, BACKUP_DIR))
@@ -669,6 +671,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/backup/start":
                 if JOB.running:
                     return self._send(409, {"error": "A backup is already running"})
+                if not p.get("password") and p.get("root") and p.get("host") and p.get("user"):
+                    saved = load_json(os.path.join(account_dir(p["root"], p["host"], p["user"]), "account.json"), {})
+                    p["password"] = saved.get("password", "")
                 for k in ("root", "host", "user", "password"):
                     if not p.get(k):
                         return self._send(400, {"error": f"Missing {k}"})
@@ -791,7 +796,9 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <div style="display:flex;gap:10px"><div style="flex:1"><label>Port</label><input type="number" id="port" value="993"></div>
   <div style="flex:1"><label>&nbsp;</label><label style="margin:9px 0;color:var(--tx)"><input type="checkbox" id="ssl" checked onchange="port.value=ssl.checked?993:143"> SSL/TLS</label></div></div>
   <label>Username</label><input type="text" id="user" autocomplete="off">
-  <label>Password (never saved – use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
+  <label>Password (use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
+  <label style="margin:8px 0 0;color:var(--tx)"><input type="checkbox" id="savepw"> Remember password on this drive</label>
+  <div style="font-size:11px;color:var(--mut);margin-top:2px">Stored as plain text in the backup folder – anyone holding the drive can read it.</div>
   <button class="p" id="go" onclick="start()">⬇ Start / update backup</button>
   <button class="s" id="stop" onclick="stopJob()" style="display:none;margin-left:8px">Stop</button>
  </div>
@@ -837,13 +844,13 @@ async function loadDrives(){
 async function setRoot(p){
  root=p;$("root").value=p;loadDrives();
  const a=await api("/api/accounts?"+qs({root:p}));
- if(a.length){const x=a[0];$("rootinfo").textContent="Existing backup recognised: "+a.map(y=>y.user+"@"+y.host).join(", ")+" – enter the password and press Start to update it.";
-  $("host").value=x.host;$("user").value=x.user;$("ssl").checked=x.ssl!==false;if(x.port)$("port").value=x.port;}
+ if(a.length){const x=a[0];$("rootinfo").textContent="Existing backup recognised: "+a.map(y=>y.user+"@"+y.host).join(", ")+" – "+(x.password?"password loaded – press Start to update it.":"enter the password and press Start to update it.");
+  $("host").value=x.host;$("user").value=x.user;$("ssl").checked=x.ssl!==false;$("password").value=x.password||"";$("savepw").checked=!!x.password;if(x.port)$("port").value=x.port;}
  else $("rootinfo").textContent="No backup here yet – one will be created in "+p+"/IMAP-Backup";}
 $("root").onchange=()=>setRoot($("root").value.trim());
 async function start(){
  try{await api("/api/backup/start",{method:"POST",body:JSON.stringify({root:$("root").value.trim(),host:$("host").value.trim(),
-  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value})});poll();}
+  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked})});poll();}
  catch(e){alert(e.message)}}
 async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})}
 let timer;
