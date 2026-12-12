@@ -67,7 +67,8 @@ class Job:
         self.progress = {"phase": "idle", "folder": "", "folders_done": 0, "folders_total": 0,
                          "server_total": 0, "need_total": 0, "done": 0, "bytes": 0,
                          "folder_done": 0, "folder_total": 0, "current": "",
-                         "started": 0, "last_activity": 0, "finished": False}
+                         "started": 0, "last_activity": 0, "finished": False,
+                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100}
 
     def say(self, msg, kind="info"):
         with self.lock:
@@ -321,69 +322,121 @@ def run_backup(p):
     finally:
         J.running = False
 
+PLOCK = threading.Lock()
+
 def download_folder(sess, pl):
+    """Download a folder's new mails over several IMAP connections in parallel."""
+    import queue
     J, P = JOB, JOB.progress
     name, fdir, state = pl["name"], pl["fdir"], pl["state"]
-    todo = pl["todo"]
-    last_save = time.time()
-    k = 0
-    while k < len(todo) and not J.stop:
-        batch = todo[k:k + BATCH]
+    batches = [pl["todo"][k:k + BATCH] for k in range(0, len(pl["todo"]), BATCH)]
+    want = max(1, min(8, int(sess["p"].get("workers") or 4)))
+    n_workers = min(want, len(batches))
+    q = queue.Queue()
+    for bt in batches:
+        q.put(bt)
+    errors, extra = [], []
+    last_save = [time.time()]
 
-        def fetch(c):
-            # (re)select on every call so this also works right after a reconnect
-            if sess.get("sel") != (c, name):
-                select_folder(c, name)
-                sess["sel"] = (c, name)
-            return c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
+    def worker(idx):
+        ws = sess if idx == 0 else {"p": sess["p"], "c": None, "sel": None}
+        if idx:
+            try:
+                ws["c"] = connect(sess["p"])
+                extra.append(ws)
+            except Exception as e:
+                J.say(f"Server refused connection #{idx + 1} ({e}) – continuing with fewer connections", "warn")
+                return
+        while not J.stop and not errors:
+            try:
+                batch = q.get_nowait()
+            except queue.Empty:
+                return
 
-        typ, d = with_retry(sess, f"downloading {name}", fetch)
-        if typ != "OK":
-            raise RuntimeError(f"fetch failed in {name}: {d}")
-        got = set()
-        for item in d:
-            if not isinstance(item, tuple):
-                continue
-            m = re.search(r"UID (\d+)", item[0].decode("utf-8", "replace"))
-            if not m:
-                continue
-            uid = int(m.group(1))
-            fn = os.path.join(fdir, f"{state['uidvalidity']}_{uid}.eml")
-            with open(fn + ".part", "wb") as f:
-                f.write(item[1])
-            os.replace(fn + ".part", fn)
+            def fetch(c, batch=batch):
+                if ws.get("sel") != (c, name):   # (re)select on first use and after any reconnect
+                    select_folder(c, name)
+                    ws["sel"] = (c, name)
+                return c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
+            t0 = time.time()
             try:
-                t = imaplib.Internaldate2tuple(item[0])
-                if t:
-                    ts = time.mktime(t)
-                    os.utime(fn, (ts, ts))
-            except Exception:
-                pass
-            try:
-                h = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(item[1][:20000])
-                P["current"] = f"{name} › {str(h['subject'] or '(no subject)')[:90]}"
-            except Exception:
-                P["current"] = f"{name} › {os.path.basename(fn)}"
-            state["uids"].append(uid)
-            got.add(uid)
-            P["done"] += 1
-            P["folder_done"] += 1
-            P["bytes"] += len(item[1])
-            P["last_activity"] = time.time()
-        missing = [u for u in batch if u not in got]
-        if missing:
-            J.say(f"{name}: {len(missing)} mails vanished from the server meanwhile, skipped", "warn")
-        k += len(batch)
-        if time.time() - last_save > 5 or k >= len(todo):
-            save_json(pl["state_path"], state)
-            last_save = time.time()
-        if k % (BATCH * 4) == 0 or k >= len(todo):
-            el = max(time.time() - P["started"], 1)
-            J.say(f"{name}: {P['folder_done']:,}/{P['folder_total']:,} · overall {P['done']:,}/{P['need_total']:,} · "
-                  f"{human_bytes(P['bytes'])} · {P['done'] / el:.1f} mails/s")
-    save_json(pl["state_path"], state)
+                typ, d = with_retry(ws, f"downloading {name}", fetch)
+                if typ != "OK":
+                    raise RuntimeError(f"fetch failed in {name}: {d}")
+            except Exception as e:
+                errors.append(e)
+                return
+            t1 = time.time()
+            got, written = set(), []
+            for item in d:
+                if not isinstance(item, tuple):
+                    continue
+                m = re.search(r"UID (\d+)", item[0].decode("utf-8", "replace"))
+                if not m:
+                    continue
+                uid = int(m.group(1))
+                fn = os.path.join(fdir, f"{state['uidvalidity']}_{uid}.eml")
+                with open(fn + ".part", "wb") as f:
+                    f.write(item[1])
+                os.replace(fn + ".part", fn)
+                try:
+                    t = imaplib.Internaldate2tuple(item[0])
+                    if t:
+                        ts = time.mktime(t)
+                        os.utime(fn, (ts, ts))
+                except Exception:
+                    pass
+                try:
+                    h = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(item[1][:20000])
+                    cur = f"{name} › {str(h['subject'] or '(no subject)')[:90]}"
+                except Exception:
+                    cur = f"{name} › {os.path.basename(fn)}"
+                got.add(uid)
+                written.append((uid, len(item[1]), cur))
+            t2 = time.time()
+            with PLOCK:
+                for uid, size, cur in written:
+                    state["uids"].append(uid)
+                    P["done"] += 1
+                    P["folder_done"] += 1
+                    P["bytes"] += size
+                    P["current"] = cur
+                P["t_server"] += t1 - t0
+                P["t_disk"] += t2 - t1
+                P["last_activity"] = time.time()
+                missing = [u for u in batch if u not in got]
+                if missing:
+                    J.say(f"{name}: {len(missing)} mails vanished from the server meanwhile, skipped", "warn")
+                if time.time() - last_save[0] > 5:
+                    ts0 = time.time()
+                    save_json(pl["state_path"], state)
+                    P["t_disk"] += time.time() - ts0
+                    last_save[0] = time.time()
+                if P["done"] >= P["next_log"]:
+                    P["next_log"] = P["done"] + 100
+                    el = max(time.time() - P["started"], 1)
+                    tot = max(P["t_server"] + P["t_disk"], 0.001)
+                    J.say(f"{name}: {P['folder_done']:,}/{P['folder_total']:,} · overall {P['done']:,}/{P['need_total']:,} · "
+                          f"{human_bytes(P['bytes'])} · {P['done'] / el:.1f} mails/s · "
+                          f"server {P['t_server'] / tot * 100:.0f}% / drive {P['t_disk'] / tot * 100:.0f}% of time")
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_workers)]
+    if n_workers > 1:
+        J.say(f"{name}: downloading over {n_workers} parallel connections")
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for ws in extra:
+        try:
+            ws["c"].logout()
+        except Exception:
+            pass
+    with PLOCK:
+        save_json(pl["state_path"], state)
+    if errors:
+        raise errors[0]
     J.say(f"{name}: done ({P['folder_done']:,} mails)", "ok")
-
 
 # ───────────────────────── Browsing ─────────────────────────
 
@@ -795,6 +848,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <label>Server</label><input type="text" id="host" placeholder="imap.example.com">
   <div style="display:flex;gap:10px"><div style="flex:1"><label>Port</label><input type="number" id="port" value="993"></div>
   <div style="flex:1"><label>&nbsp;</label><label style="margin:9px 0;color:var(--tx)"><input type="checkbox" id="ssl" checked onchange="port.value=ssl.checked?993:143"> SSL/TLS</label></div></div>
+  <label>Parallel connections (1–8) – more = faster if the server is the bottleneck</label><input type="number" id="workers" value="4" min="1" max="8">
   <label>Username</label><input type="text" id="user" autocomplete="off">
   <label>Password (use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
   <label style="margin:8px 0 0;color:var(--tx)"><input type="checkbox" id="savepw"> Remember password on this drive</label>
@@ -811,6 +865,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   </div>
   <div class="pbar" id="pbar"><div id="pfill"></div></div>
   <div class="pct"><span id="pl">Ready</span><span id="pr"></span></div>
+  <div id="bn" style="font-size:12px;color:var(--mut);margin:-4px 0 10px;min-height:16px"></div>
   <div id="now"><span class="dot"></span><span id="nowtxt">Waiting to start</span></div>
   <div id="log"></div></div>
 </section>
@@ -850,7 +905,7 @@ async function setRoot(p){
 $("root").onchange=()=>setRoot($("root").value.trim());
 async function start(){
  try{await api("/api/backup/start",{method:"POST",body:JSON.stringify({root:$("root").value.trim(),host:$("host").value.trim(),
-  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked})});poll();}
+  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4})});poll();}
  catch(e){alert(e.message)}}
 async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})}
 let timer;
@@ -874,6 +929,7 @@ async function poll(){
  const ph={idle:"Ready",connecting:"Connecting to server…",scanning:`Counting mails in folder ${p.folders_done+1}/${p.folders_total}…`,
   downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,done:p.finished?"Backup complete ✓":"Stopped",error:"Failed"}[p.phase]||"";
  $("pl").textContent=ph;$("pr").textContent=p.need_total?pct.toFixed(1)+"%  ·  "+hb(p.bytes):"";
+ const tt=p.t_server+p.t_disk;$("bn").textContent=p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing to drive ${Math.round(p.t_disk/tt*100)}%`:"";
  const idle=s.now-p.last_activity,n=$("now");n.className=s.running?"run":(p.phase==="error"?"err":"");
  $("nowtxt").textContent=s.running?(p.phase==="downloading"&&p.current?p.current:ph)+(idle>8?`   (waiting for server… ${Math.round(idle)} s – still alive, large mails take a moment)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
  if(s.running)timer=setTimeout(poll,700);}
