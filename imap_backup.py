@@ -619,12 +619,32 @@ def main():
         except OSError:
             port += 1
     url = f"http://127.0.0.1:{port}/"
-    print(f"IMAP Backup running at {url}  (Ctrl+C to quit)")
-    threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
+        import webview  # native window (WKWebView / WebView2 / GTK); optional
+    except Exception:
+        webview = None
+    if webview is None:
+        print(f"IMAP Backup running at {url}  (Ctrl+C to quit)")
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return
+    win = webview.create_window("IMAP Backup", url, width=1280, height=820, min_size=(900, 560))
+    def serve():
         srv.serve_forever()
-    except KeyboardInterrupt:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        webview.settings["ALLOW_DOWNLOADS"] = True
+    except Exception:
         pass
+    webview.start()
+    srv.shutdown()
 
 if __name__ == "__main__":
     main()
