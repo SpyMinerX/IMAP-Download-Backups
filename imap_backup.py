@@ -134,6 +134,21 @@ def select_folder(c, name):
     typ, d = c.uid("SEARCH", None, "ALL")
     return uv, [int(x) for x in (d[0] or b"").split()]
 
+def fetch_flags(c):
+    """{uid: [flags]} for every mail in the selected folder (one cheap command)."""
+    typ, d = c.uid("FETCH", "1:*", "(UID FLAGS)")
+    out = {}
+    if typ != "OK":
+        return out
+    for item in d:
+        raw = item[0] if isinstance(item, tuple) else item
+        if not isinstance(raw, bytes):
+            continue
+        m = re.search(rb"UID (\d+)", raw)
+        if m:
+            out[int(m.group(1))] = [f.decode("utf-8", "replace") for f in imaplib.ParseFlags(raw)]
+    return out
+
 def with_retry(sess, what, fn):
     """Run fn(connection); on network trouble reconnect and try again."""
     for attempt in range(1, RETRIES + 1):
@@ -187,11 +202,16 @@ def run_backup(p):
             os.makedirs(fdir, exist_ok=True)
             state_path = os.path.join(fdir, ".state.json")
             state = load_json(state_path, {"uidvalidity": None, "uids": []})
-            uv, uids = with_retry(sess, f"scanning {name}", lambda c: select_folder(c, name))
+            def scan(c):
+                uv_, uids_ = select_folder(c, name)
+                return uv_, uids_, (fetch_flags(c) if uids_ else {})
+            uv, uids, flags = with_retry(sess, f"scanning {name}", scan)
             if state["uidvalidity"] not in (None, uv):
                 J.say(f"{name}: server renumbered mails (UIDVALIDITY changed) – re-checking everything", "warn")
                 state["uids"] = []
             state.update(uidvalidity=uv, imap_name=name)
+            state["flags"] = {str(u): f for u, f in flags.items()}  # read/starred etc., refreshed every run
+            save_json(state_path, state)
             have = set(state["uids"])
             todo = [u for u in uids if u not in have]
             P["server_total"] += len(uids)
@@ -334,11 +354,13 @@ def list_folders(root, account):
     out = []
     for dp, dn, fn in os.walk(acc):
         dn[:] = sorted(x for x in dn if not x.startswith("."))
-        n = sum(1 for f in fn if f.endswith(".eml"))
+        emls = [f for f in fn if f.endswith(".eml")]
         rel = os.path.relpath(dp, acc)
         if rel == ".":
             continue
-        out.append({"path": rel.replace(os.sep, "/"), "count": n})
+        fl, known = folder_flags(dp)
+        unread = sum(1 for f in emls if known and "\\Seen" not in fl.get(f, {"\\Seen"}))
+        out.append({"path": rel.replace(os.sep, "/"), "count": len(emls), "unread": unread})
     out.sort(key=lambda f: (f["path"].lower() != "inbox", f["path"].lower()))
     return out
 
@@ -353,6 +375,12 @@ def summarize(path):
               for p in msg.walk() if not p.is_multipart())
     return {"s": str(msg["subject"] or "(no subject)"), "f": str(msg["from"] or ""),
             "t": str(msg["to"] or ""), "d": ts, "a": att}
+
+def folder_flags(fdir):
+    """{filename: set(flags)} from the folder's .state.json (filename = <uidvalidity>_<uid>.eml)."""
+    st = load_json(os.path.join(fdir, ".state.json"), {})
+    uv, fl = st.get("uidvalidity"), st.get("flags", {})
+    return {f"{uv}_{u}.eml": set(v) for u, v in fl.items()}, bool(fl)
 
 def folder_index(root, account, folder):
     fdir = safe_join(root, account, *folder.split("/"))
@@ -465,9 +493,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, list_folders(root, g("account")))
             if u.path == "/api/messages":
                 fdir, idx = folder_index(root, g("account"), g("folder"))
-                s = g("q").lower()
-                rows = [{"file": f, **v} for f, v in idx.items()
-                        if not s or s in (v["s"] + " " + v["f"] + " " + v["t"]).lower()]
+                fl, known = folder_flags(fdir)
+                s, flt = g("q").lower(), g("flt")
+                rows = []
+                for f, v in idx.items():
+                    flags = fl.get(f, {"\\Seen"} if known else set())  # unknown = treat as read
+                    unread, star = known and "\\Seen" not in flags, "\\Flagged" in flags
+                    if flt == "unread" and not unread or flt == "starred" and not star:
+                        continue
+                    if s and s not in (v["s"] + " " + v["f"] + " " + v["t"]).lower():
+                        continue
+                    rows.append({"file": f, **v, "u": unread, "st": star})
                 rows.sort(key=lambda r: r["d"], reverse=True)
                 off, lim = int(g("offset") or 0), 200
                 return self._send(200, {"total": len(rows), "rows": rows[off:off + lim]})
@@ -579,6 +615,9 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 #list{width:390px;overflow:auto;background:#fff;border-right:1px solid var(--bd)}
 .m{padding:10px 14px;border-bottom:1px solid #eff0f7;cursor:pointer}
 .m:hover{background:#f6f7fd}.m.on{background:#eceeff;box-shadow:inset 3px 0 0 var(--ac)}
+.m.unread b{font-weight:700}.m:not(.unread) b{font-weight:500}
+.m.unread:before{content:"";float:left;width:9px;height:9px;border-radius:50%;background:var(--ac);margin:5px 8px 0 -4px}
+.star{color:#f5a623}
 .m b,.m div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
 .m div{color:var(--mut);font-size:13px}.m small{color:#9aa0b8}
 #view{flex:1;min-width:0;background:#fff;display:flex;flex-direction:column;overflow:auto}
@@ -624,7 +663,8 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 </section>
 <section id="browse">
  <div class="bar"><span id="broot"></span><select id="acct" onchange="loadFolders()"></select>
-  <input id="q" type="search" placeholder="Search subject / from / to" oninput="debounce()" style="flex:1;max-width:340px"></div>
+  <input id="q" type="search" placeholder="Search subject / from / to" oninput="debounce()" style="flex:1;max-width:340px">
+  <select id="flt" onchange="offset=0;loadMessages(true)"><option value="">All mail</option><option value="unread">Unread</option><option value="starred">★ Starred</option></select></div>
  <div class="panes"><div id="folders"></div><div id="list"></div>
   <div id="view"><div class="empty">Select a backup drive on the Backup tab, then pick a folder and a message.</div></div></div>
 </section>
@@ -692,21 +732,21 @@ async function loadFolders(){
  $("folders").innerHTML="";
  f.forEach(x=>{const e=document.createElement("div");e.className="f";
   const depth=x.path.split("/").length-1;e.style.paddingLeft=(10+depth*14)+"px";
-  e.innerHTML="<div></div><span></span>";e.firstChild.textContent=x.path.split("/").pop();e.lastChild.textContent=x.count||"";
+  e.innerHTML="<div></div><span></span>";e.firstChild.textContent=x.path.split("/").pop();e.lastChild.textContent=x.unread?x.unread+" / "+x.count:(x.count||"");
   e.onclick=()=>{document.querySelectorAll(".f").forEach(z=>z.classList.remove("on"));e.classList.add("on");folder=x.path;offset=0;loadMessages(true)};
   $("folders").appendChild(e);});
  const inbox=[...document.querySelectorAll(".f")][0];if(inbox)inbox.click();}
 let dt;function debounce(){clearTimeout(dt);dt=setTimeout(()=>{offset=0;loadMessages(true)},300)}
 async function loadMessages(reset){
  if(reset)$("list").innerHTML='<div class="empty">Loading…</div>';
- const r=await api("/api/messages?"+qs({root,account:$("acct").value,folder,q:$("q").value,offset}));
+ const r=await api("/api/messages?"+qs({root,account:$("acct").value,folder,q:$("q").value,flt:$("flt").value,offset}));
  if(reset)$("list").innerHTML="";
  $("list").querySelector(".more")?.remove();
  if(!r.total&&reset)$("list").innerHTML='<div class="empty">No messages</div>';
- r.rows.forEach(m=>{const e=document.createElement("div");e.className="m";
+ r.rows.forEach(m=>{const e=document.createElement("div");e.className="m"+(m.u?" unread":"");
   const d=new Date(m.d*1000).toLocaleString();
   e.innerHTML="<b></b><div></div><small></small>";
-  e.children[0].textContent=(m.a?"📎 ":"")+m.s;e.children[1].textContent=m.f;e.children[2].textContent=d;
+  e.children[0].textContent=(m.a?"📎 ":"")+m.s;if(m.st){const st=document.createElement("span");st.className="star";st.textContent="★ ";e.children[0].prepend(st)}e.children[1].textContent=m.f;e.children[2].textContent=d;
   e.onclick=()=>{document.querySelectorAll(".m").forEach(z=>z.classList.remove("on"));e.classList.add("on");show(m.file)};
   $("list").appendChild(e);});
  offset+=r.rows.length;
