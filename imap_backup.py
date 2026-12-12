@@ -131,6 +131,18 @@ To browse the backup like an inbox, use the viewer app stored here:
 Then open the "Browse" tab. The app finds this drive by itself when started from it.
 """
 
+def tls_context():
+    """Verified TLS context that also works inside the packaged app (which has no system CA path)."""
+    for cafile in (None, "/etc/ssl/cert.pem"):
+        try:
+            if cafile is None:
+                import certifi
+                cafile = certifi.where()
+            return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            continue
+    return ssl.create_default_context()
+
 def ensure_viewer(base):
     """Keep a copy of the viewer apps (Windows exe + macOS app) on the backup drive."""
     import urllib.request
@@ -142,7 +154,7 @@ def ensure_viewer(base):
             continue
         try:
             req = urllib.request.Request(RELEASE_URL + name, headers={"User-Agent": "imap-backup"})
-            with urllib.request.urlopen(req, timeout=120) as r, open(dest + ".part", "wb") as out:
+            with urllib.request.urlopen(req, timeout=120, context=tls_context()) as r, open(dest + ".part", "wb") as out:
                 while True:
                     chunk = r.read(1 << 20)
                     if not chunk:
