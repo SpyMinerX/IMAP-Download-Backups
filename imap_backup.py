@@ -430,44 +430,92 @@ def list_folders(root, account):
     return out
 
 def summarize(path):
+    """Cheap header-only summary (reads just the first 64 KB of the file)."""
     with open(path, "rb") as f:
-        msg = email.message_from_binary_file(f, policy=email.policy.default)  # full parse for attachments
+        head = f.read(65536)
+    msg = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(head)
     try:
         ts = email.utils.parsedate_to_datetime(str(msg["date"])).timestamp()
     except Exception:
         ts = os.path.getmtime(path)
-    att = any(p.get_filename() or p.get_content_disposition() == "attachment"
-              for p in msg.walk() if not p.is_multipart())
+    att = (msg.get_content_type() or "").lower() in ("multipart/mixed", "multipart/report", "application/pkcs7-mime")
     return {"s": str(msg["subject"] or "(no subject)"), "f": str(msg["from"] or ""),
             "t": str(msg["to"] or ""), "d": ts, "a": att}
 
+IDX = {}          # folder dir -> {filename: summary}
+INDEXERS = {}     # folder dir -> {"done", "total", "running"}
+IDX_LOCK = threading.Lock()
+_FLAG_CACHE = {}
+
 def folder_flags(fdir):
     """{filename: set(flags)} from the folder's .state.json (filename = <uidvalidity>_<uid>.eml)."""
-    st = load_json(os.path.join(fdir, ".state.json"), {})
+    path = os.path.join(fdir, ".state.json")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}, False
+    c = _FLAG_CACHE.get(path)
+    if c and c[0] == mt:
+        return c[1], c[2]
+    st = load_json(path, {})
     uv, fl = st.get("uidvalidity"), st.get("flags", {})
-    return {f"{uv}_{u}.eml": set(v) for u, v in fl.items()}, bool(fl)
+    res = ({f"{uv}_{u}.eml": set(v) for u, v in fl.items()}, bool(fl))
+    _FLAG_CACHE[path] = (mt, *res)
+    return res
 
-def folder_index(root, account, folder):
-    fdir = safe_join(root, account, *folder.split("/"))
-    ipath = os.path.join(fdir, ".index.json")
-    idx = load_json(ipath, {})
-    files = [f for f in os.listdir(fdir) if f.endswith(".eml")]
-    dirty = False
-    for f in files:
+def get_idx(fdir):
+    with IDX_LOCK:
+        if fdir not in IDX:
+            IDX[fdir] = load_json(os.path.join(fdir, ".index.json"), {})
+        return IDX[fdir]
+
+def save_idx(fdir):
+    try:
+        save_json(os.path.join(fdir, ".index.json"), dict(get_idx(fdir)))
+    except (OSError, RuntimeError):
+        pass
+
+def index_files(fdir, names):
+    idx = get_idx(fdir)
+    for f in names:
         if f not in idx:
             try:
                 idx[f] = summarize(os.path.join(fdir, f))
             except Exception:
                 idx[f] = {"s": "(unreadable)", "f": "", "t": "", "d": 0, "a": False}
-            dirty = True
-    for f in [f for f in idx if f not in set(files)]:
-        del idx[f]
-    if dirty:
+
+def start_indexer(fdir, files):
+    """Index every mail of a folder in the background so search works; returns progress dict."""
+    st = INDEXERS.setdefault(fdir, {"done": 0, "total": 0, "running": False})
+    if st["running"]:
+        return st
+    idx = get_idx(fdir)
+    todo = [f for f in files if f not in idx]
+    st.update(total=len(files), done=len(files) - len(todo))
+    if not todo:
+        return st
+    st["running"] = True
+    base = len(files) - len(todo)
+    def work():
         try:
-            save_json(ipath, idx)
-        except OSError:
-            pass
-    return fdir, idx
+            for k in range(0, len(todo), 200):
+                index_files(fdir, todo[k:k + 200])
+                st["done"] = base + min(k + 200, len(todo))
+                if (k // 200) % 10 == 9:
+                    save_idx(fdir)
+            save_idx(fdir)
+        finally:
+            st["done"] = st["total"]
+            st["running"] = False
+    threading.Thread(target=work, daemon=True).start()
+    return st
+
+def uid_of(fn):
+    m = re.search(r"_(\d+)\.eml$", fn)
+    return int(m.group(1)) if m else 0
+
+def list_eml(fdir):
+    return sorted((f for f in os.listdir(fdir) if f.endswith(".eml")), key=uid_of, reverse=True)
 
 def attachments_of(msg):
     return [p for p in msg.walk() if not p.is_multipart()
@@ -559,21 +607,31 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/folders":
                 return self._send(200, list_folders(root, g("account")))
             if u.path == "/api/messages":
-                fdir, idx = folder_index(root, g("account"), g("folder"))
+                fdir = safe_join(root, g("account"), *g("folder").split("/"))
+                files = list_eml(fdir)
                 fl, known = folder_flags(fdir)
-                s, flt = g("q").lower(), g("flt")
-                rows = []
-                for f, v in idx.items():
-                    flags = fl.get(f, {"\\Seen"} if known else set())  # unknown = treat as read
-                    unread, star = known and "\\Seen" not in flags, "\\Flagged" in flags
-                    if flt == "unread" and not unread or flt == "starred" and not star:
-                        continue
-                    if s and s not in (v["s"] + " " + v["f"] + " " + v["t"]).lower():
-                        continue
-                    rows.append({"file": f, **v, "u": unread, "st": star})
-                rows.sort(key=lambda r: r["d"], reverse=True)
+                qtext, flt = g("q").lower(), g("flt")
                 off, lim = int(g("offset") or 0), 200
-                return self._send(200, {"total": len(rows), "rows": rows[off:off + lim]})
+                st = start_indexer(fdir, files) if (off == 0 or qtext) else INDEXERS.get(fdir, {})
+                def flagged(f):
+                    flags = fl.get(f, {"\\Seen"} if known else set())  # unknown = treat as read
+                    return known and "\\Seen" not in flags, "\\Flagged" in flags
+                cand = files
+                if flt:
+                    cand = [f for f in files if (flagged(f)[0] if flt == "unread" else flagged(f)[1])]
+                idx = get_idx(fdir)
+                if qtext:   # search only sees mails indexed so far (progress is reported to the UI)
+                    cand = [f for f in cand if f in idx and qtext in (idx[f]["s"] + " " + idx[f]["f"] + " " + idx[f]["t"]).lower()]
+                page = cand[off:off + lim]
+                index_files(fdir, page)   # lazy: only the visible page is read from disk
+                rows = []
+                for f in page:
+                    u_, st_ = flagged(f)
+                    rows.append({"file": f, **idx[f], "u": u_, "st": st_})
+                return self._send(200, {"total": len(cand), "rows": rows, "indexing": dict(st or {})})
+            if u.path == "/api/index_status":
+                fdir = safe_join(root, g("account"), *g("folder").split("/"))
+                return self._send(200, dict(INDEXERS.get(fdir, {"done": 0, "total": 0, "running": False})))
             if u.path == "/api/message":
                 return self._send(200, read_message(root, g("account"), g("folder"), g("file")))
             if u.path == "/api/attachment":
@@ -670,6 +728,14 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 #log{background:#14152a;border-radius:10px;font:12px ui-monospace,Menlo,Consolas,monospace;padding:10px 12px;height:230px;overflow:auto;margin-top:12px}
 #log div{padding:1px 0;white-space:pre-wrap}#log .t{color:#6b7099;margin-right:8px}
 .k-info{color:#d5d8f5}.k-ok{color:#5be0a0}.k-warn{color:#f5c25b}.k-err{color:#ff7b80}
+#loadbar{position:fixed;left:0;top:0;height:3px;width:100%;z-index:9;opacity:0;transition:opacity .25s;pointer-events:none;
+ background:linear-gradient(90deg,transparent,#fff 40%,#ffd86b 60%,transparent);background-size:50% 100%;background-repeat:no-repeat;animation:ld 1.1s linear infinite}
+#loadbar.on{opacity:1}
+@keyframes ld{from{background-position:-50% 0}to{background-position:150% 0}}
+#idxrow{display:none;padding:6px 14px;background:#f6f7fd;border-bottom:1px solid var(--bd);font-size:12px;color:var(--mut);align-items:center;gap:10px}
+#idxrow.on{display:flex}#idxrow .pbar{flex:1;height:6px}
+.skel{height:58px;margin:0;border-bottom:1px solid #eff0f7;background:linear-gradient(90deg,#f1f2f9 25%,#e6e8f5 37%,#f1f2f9 63%);background-size:400% 100%;animation:sk 1.3s ease infinite}
+@keyframes sk{0%{background-position:100% 0}100%{background-position:0 0}}
 #browse{flex-direction:column}
 .bar{padding:10px 14px;background:#fff;border-bottom:1px solid var(--bd);display:flex;gap:10px;align-items:center}
 .bar select{padding:7px 10px;border:1px solid var(--bd);border-radius:8px;font:inherit;background:#fafbff}
@@ -697,6 +763,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 #body{flex:1;border:0;width:100%;min-height:300px}
 .empty{color:#9aa0b8;padding:34px;text-align:center}
 </style></head><body>
+<div id="loadbar"></div>
 <header><svg viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#fff" opacity=".18"/><rect x="14" y="10" width="36" height="22" rx="4" fill="#fff"/><path d="M16 13l16 12 16-12" fill="none" stroke="#7b3fe4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 35v8m-5-4l5 5 5-5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><rect x="12" y="47" width="40" height="9" rx="4" fill="#fff"/><circle cx="45" cy="51.5" r="2" fill="#1fb978"/></svg><h1>IMAP Backup</h1>
 <button class="tab on" data-t="backup">Backup</button><button class="tab" data-t="browse">Browse</button><span style="flex:1"></span><button class="s" onclick="quit()">Quit</button></header>
 <main>
@@ -732,6 +799,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
  <div class="bar"><span id="broot"></span><select id="acct" onchange="loadFolders()"></select>
   <input id="q" type="search" placeholder="Search subject / from / to" oninput="debounce()" style="flex:1;max-width:340px">
   <select id="flt" onchange="offset=0;loadMessages(true)"><option value="">All mail</option><option value="unread">Unread</option><option value="starred">★ Starred</option></select></div>
+ <div id="idxrow"><span id="idxtxt"></span><div class="pbar run"><div id="idxfill"></div></div></div>
  <div class="panes"><div id="folders"></div><div id="list"></div>
   <div id="view"><div class="empty">Select a backup drive on the Backup tab, then pick a folder and a message.</div></div></div>
 </section>
@@ -739,7 +807,9 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 <script>
 const TOKEN="__TOKEN__";
 const $=id=>document.getElementById(id);
-const api=(p,o={})=>fetch(p,{...o,headers:{"X-Token":TOKEN,"Content-Type":"application/json"}}).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j});
+let pending=0;const lb=()=>$("loadbar").classList.toggle("on",pending>0);
+const api=(p,o={},quiet=false)=>{if(!quiet){pending++;lb()}
+ return fetch(p,{...o,headers:{"X-Token":TOKEN,"Content-Type":"application/json"}}).then(async r=>{const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}).finally(()=>{if(!quiet){pending--;lb()}})};
 const qs=o=>new URLSearchParams(o).toString();
 let root="",folder="",cur=null,offset=0;
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{
@@ -795,30 +865,49 @@ async function openBrowse(){
  $("acct").innerHTML="";a.forEach(x=>{const o=document.createElement("option");o.value=x.dir;o.textContent=x.user+"@"+x.host;$("acct").appendChild(o)});
  if(a.length)loadFolders();else $("folders").innerHTML='<div class="empty">No backup on this drive</div>';}
 async function loadFolders(){
+ $("folders").innerHTML='<div class="skel" style="height:34px;margin:6px"></div>'.repeat(6);
  const f=await api("/api/folders?"+qs({root,account:$("acct").value}));
  $("folders").innerHTML="";
  f.forEach(x=>{const e=document.createElement("div");e.className="f";
   const depth=x.path.split("/").length-1;e.style.paddingLeft=(10+depth*14)+"px";
   e.innerHTML="<div></div><span></span>";e.firstChild.textContent=x.path.split("/").pop();e.lastChild.textContent=x.unread?x.unread+" / "+x.count:(x.count||"");
-  e.onclick=()=>{document.querySelectorAll(".f").forEach(z=>z.classList.remove("on"));e.classList.add("on");folder=x.path;offset=0;loadMessages(true)};
+  e.onclick=()=>{document.querySelectorAll(".f").forEach(z=>z.classList.remove("on"));e.classList.add("on");folder=x.path;offset=0;pendingSearch=false;loadMessages(true)};
   $("folders").appendChild(e);});
  const inbox=[...document.querySelectorAll(".f")][0];if(inbox)inbox.click();}
 let dt;function debounce(){clearTimeout(dt);dt=setTimeout(()=>{offset=0;loadMessages(true)},300)}
+let seq=0,loadingMore=false,idxTimer,io;
+const skel=n=>Array.from({length:n},()=>'<div class="skel"></div>').join("");
 async function loadMessages(reset){
- if(reset)$("list").innerHTML='<div class="empty">Loading…</div>';
- const r=await api("/api/messages?"+qs({root,account:$("acct").value,folder,q:$("q").value,flt:$("flt").value,offset}));
+ const my=++seq;if(!reset&&loadingMore)return;loadingMore=true;
+ if(reset){$("list").innerHTML=skel(8);$("list").scrollTop=0}
+ let r;try{r=await api("/api/messages?"+qs({root,account:$("acct").value,folder,q:$("q").value,flt:$("flt").value,offset}))}
+ catch(e){loadingMore=false;if(my===seq)$("list").innerHTML='<div class="empty">'+e.message+"</div>";return}
+ if(my!==seq)return;loadingMore=false;
  if(reset)$("list").innerHTML="";
  $("list").querySelector(".more")?.remove();
- if(!r.total&&reset)$("list").innerHTML='<div class="empty">No messages</div>';
+ if(!r.total&&reset)$("list").innerHTML='<div class="empty">'+($("q").value&&r.indexing&&r.indexing.running?"No matches yet – still indexing…":"No messages")+"</div>";
  r.rows.forEach(m=>{const e=document.createElement("div");e.className="m"+(m.u?" unread":"");
   const d=new Date(m.d*1000).toLocaleString();
   e.innerHTML="<b></b><div></div><small></small>";
-  e.children[0].textContent=(m.a?"📎 ":"")+m.s;if(m.st){const st=document.createElement("span");st.className="star";st.textContent="★ ";e.children[0].prepend(st)}e.children[1].textContent=m.f;e.children[2].textContent=d;
+  e.children[0].textContent=(m.a?"📎 ":"")+m.s;if(m.st){const st=document.createElement("span");st.className="star";st.textContent="★ ";e.children[0].prepend(st)}
+  e.children[1].textContent=m.f;e.children[2].textContent=d;
   e.onclick=()=>{document.querySelectorAll(".m").forEach(z=>z.classList.remove("on"));e.classList.add("on");show(m.file)};
   $("list").appendChild(e);});
  offset+=r.rows.length;
- if(offset<r.total){const b=document.createElement("div");b.className="empty more";b.textContent=`Load more (${r.total-offset} left)`;b.style.cursor="pointer";b.onclick=()=>loadMessages(false);$("list").appendChild(b);}}
+ if(offset<r.total){const b=document.createElement("div");b.className="empty more";b.textContent=`Loading more… (${(r.total-offset).toLocaleString()} left)`;$("list").appendChild(b);
+  io&&io.disconnect();io=new IntersectionObserver(es=>{if(es[0].isIntersecting){io.disconnect();loadMessages(false)}},{root:$("list"),rootMargin:"300px"});io.observe(b);}
+ trackIndex(r.indexing);}
+function trackIndex(st){
+ clearTimeout(idxTimer);const row=$("idxrow");
+ if(!st||!st.running){row.classList.remove("on");if(st&&st.total&&$("q").value&&pendingSearch){pendingSearch=false;offset=0;loadMessages(true)}return}
+ row.classList.add("on");if($("q").value)pendingSearch=true;
+ $("idxtxt").textContent=`Indexing mail for search… ${st.done.toLocaleString()} / ${st.total.toLocaleString()}`+($("q").value?" (results grow as indexing proceeds)":"");
+ $("idxfill").style.width=(st.total?st.done/st.total*100:0)+"%";
+ const f=folder;idxTimer=setTimeout(async()=>{if(f!==folder)return;
+  try{trackIndex(await api("/api/index_status?"+qs({root,account:$("acct").value,folder}),{},true))}catch(e){}},900);}
+let pendingSearch=false;
 async function show(file){
+ $("view").innerHTML='<div class="skel" style="height:90px"></div><div class="skel" style="height:40px"></div><div class="skel" style="height:300px"></div>';
  const m=await api("/api/message?"+qs({root,account:$("acct").value,folder,file}));
  const v=$("view");v.innerHTML='<div id="hdr"><h3></h3><div id="h1"></div><div id="h2"></div><div id="h3"></div></div><div id="atts"></div><iframe id="body" sandbox></iframe>';
  v.querySelector("h3").textContent=m.subject;
