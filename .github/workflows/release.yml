@@ -21,9 +21,31 @@ jobs:
       - run: pip install pyinstaller
       - name: Build macOS app
         if: runner.os == 'macOS'
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           pyinstaller --noconfirm --windowed --name "IMAP Backup" imap_backup.py
-          ditto -c -k --keepParent "dist/IMAP Backup.app" "${{ matrix.asset }}"
+          APP="dist/IMAP Backup.app"
+          if [ -n "$CERT_P12" ]; then
+            echo "$CERT_P12" | base64 --decode > cert.p12
+            security create-keychain -p ci build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p ci build.keychain
+            security import cert.p12 -k build.keychain -P "$CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
+            ID=$(security find-identity -v -p codesigning build.keychain | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)"/\1/')
+            codesign --deep --force --options runtime --timestamp --entitlements entitlements.plist --sign "$ID" "$APP"
+            ditto -c -k --keepParent "$APP" notarize.zip
+            xcrun notarytool submit notarize.zip --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$APP"
+          else
+            echo "No signing certificate configured - building unsigned app"
+          fi
+          ditto -c -k --keepParent "$APP" "${{ matrix.asset }}"
       - name: Build Windows exe
         if: runner.os == 'Windows'
         run: |
