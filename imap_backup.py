@@ -78,7 +78,7 @@ class Job:
                          "server_total": 0, "need_total": 0, "done": 0, "bytes": 0,
                          "folder_done": 0, "folder_total": 0, "current": "",
                          "started": 0, "last_activity": 0, "finished": False,
-                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100}
+                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0}
 
     def say(self, msg, kind="info"):
         with self.lock:
@@ -107,12 +107,32 @@ def parse_list_line(line):
 def quote_mailbox(name):
     return '"' + utf7_encode(name).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
+class _Live:
+    """Reads server data in 64 KB steps (via imaplib's own read) so the UI can show bytes arriving live."""
+    def read(self, size):
+        parts = []
+        while size > 0:
+            d = super().read(min(65536, size))
+            if not d:
+                break
+            parts.append(d)
+            size -= len(d)
+            JOB.progress["recv"] += len(d)
+            JOB.progress["last_activity"] = time.time()
+        return b"".join(parts)
+
+class LiveIMAP4(_Live, imaplib.IMAP4):
+    pass
+
+class LiveIMAP4_SSL(_Live, imaplib.IMAP4_SSL):
+    pass
+
 def connect(p):
     port = int(p.get("port") or (993 if p.get("ssl", True) else 143))
     if p.get("ssl", True):
-        c = imaplib.IMAP4_SSL(p["host"], port, timeout=STALL_TIMEOUT)
+        c = LiveIMAP4_SSL(p["host"], port, timeout=STALL_TIMEOUT)
     else:
-        c = imaplib.IMAP4(p["host"], port, timeout=STALL_TIMEOUT)
+        c = LiveIMAP4(p["host"], port, timeout=STALL_TIMEOUT)
     JOB.conns.append(c)
     c.login(p["user"], p["password"])
     return c
@@ -352,10 +372,11 @@ def download_folder(sess, pl):
     import queue
     J, P = JOB, JOB.progress
     name, fdir, state = pl["name"], pl["fdir"], pl["state"]
+    per_req = max(1, min(200, int(sess["p"].get("batch") or BATCH)))
     batches, cur, cur_b = [], [], 0
     for u in pl["todo"]:
         sz = pl.get("sizes", {}).get(u, 0)
-        if cur and (len(cur) >= BATCH or cur_b + sz > BATCH_BYTES):
+        if cur and (len(cur) >= (per_req if batches else min(5, per_req)) or cur_b + sz > BATCH_BYTES):   # tiny first request = quick feedback
             batches.append(cur)
             cur, cur_b = [], 0
         cur.append(u)
@@ -945,6 +966,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <div style="display:flex;gap:10px"><div style="flex:1"><label>Port</label><input type="number" id="port" value="993"></div>
   <div style="flex:1"><label>&nbsp;</label><label style="margin:9px 0;color:var(--tx)"><input type="checkbox" id="ssl" checked onchange="port.value=ssl.checked?993:143"> SSL/TLS</label></div></div>
   <label>Parallel connections (1–8) – more = faster if the server is the bottleneck</label><input type="number" id="workers" value="4" min="1" max="8">
+  <label>Mails per request (1–200) – smaller = steadier progress on slow servers, larger = faster on fast ones</label><input type="number" id="batch" value="25" min="1" max="200">
   <label>Username</label><input type="text" id="user" autocomplete="off">
   <label>Password (use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
   <label style="margin:8px 0 0;color:var(--tx)"><input type="checkbox" id="savepw"> Remember password on this drive</label>
@@ -1003,7 +1025,7 @@ async function setRoot(p){
 $("root").onchange=()=>setRoot($("root").value.trim());
 async function start(){
  try{await api("/api/backup/start",{method:"POST",body:JSON.stringify({root:$("root").value.trim(),host:$("host").value.trim(),
-  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4})});poll();}
+  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4,batch:+$("batch").value||25})});poll();}
  catch(e){alert(e.message)}}
 async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})}
 let timer;
@@ -1029,7 +1051,7 @@ async function poll(){
  $("pl").textContent=ph;$("pr").textContent=p.need_total?pct.toFixed(1)+"%  ·  "+hb(p.bytes):"";
  const tt=p.t_server+p.t_disk;$("bn").textContent=p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing to drive ${Math.round(p.t_disk/tt*100)}%`:"";
  const idle=s.now-p.last_activity,n=$("now");n.className=s.running?"run":(p.phase==="error"?"err":"");
- $("nowtxt").textContent=s.running?(p.phase==="downloading"&&p.current?p.current:ph)+(idle>8?`   (waiting for server… ${Math.round(idle)} s – still alive, large mails take a moment)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
+ $("nowtxt").textContent=s.running?(p.phase==="downloading"&&p.current?p.current:ph)+(p.phase==="downloading"?`   ·   ${hb(p.recv)} received`:"")+(idle>8?`   (no data for ${Math.round(idle)} s – server is slow or busy, still waiting)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
  if(s.running)timer=setTimeout(poll,700);}
 async function openBrowse(){
  root=$("root").value.trim();$("broot").textContent=root||"(no drive selected)";
