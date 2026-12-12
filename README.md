@@ -1,5 +1,7 @@
 # IMAP Backup
 
+<p align="center"><img src="assets/icon.png" width="128" alt="IMAP Backup icon"></p>
+
 Pick a USB drive, enter your IMAP login, and every folder, mail and attachment is saved as standard `.eml` files
 (`<drive>/IMAP-Backup/<user@host>/<Folder>/*.eml`). Re-running on the same drive only downloads new mail.
 The **Browse** tab shows the backup like a normal inbox (folders, search, attachments).

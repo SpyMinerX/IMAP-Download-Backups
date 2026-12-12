@@ -28,7 +28,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          pyinstaller --noconfirm --windowed --name "IMAP Backup" imap_backup.py
+          pyinstaller --noconfirm --windowed --name "IMAP Backup" --icon assets/icon.icns imap_backup.py
           APP="dist/IMAP Backup.app"
           if [ -n "$CERT_P12" ]; then
             echo "$CERT_P12" | base64 --decode > cert.p12
@@ -49,7 +49,7 @@ jobs:
       - name: Build Windows exe
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --noconfirm --onefile --noconsole --name IMAP-Backup imap_backup.py
+          pyinstaller --noconfirm --onefile --noconsole --name IMAP-Backup --icon assets/icon.ico imap_backup.py
           move dist\IMAP-Backup.exe "${{ matrix.asset }}"
       - uses: softprops/action-gh-release@v2
         with:
