@@ -18,6 +18,20 @@ import secrets, socket, ssl, string, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
+try:
+    from _version import VERSION   # written by the release build
+except Exception:
+    VERSION = "dev"
+WINDOW_MODE = "browser"            # set to "native window" in main() when pywebview is used
+
+def about():
+    sysname = {"Darwin": "macOS", "Windows": "Windows", "Linux": "Linux"}.get(platform.system(), platform.system())
+    if getattr(sys, "frozen", False):
+        kind = "macOS app" if sysname == "macOS" else "Windows exe" if sysname == "Windows" else f"{sysname} binary"
+    else:
+        kind = f"Python source (Python {platform.python_version()})"
+    return {"version": VERSION, "kind": kind, "window": WINDOW_MODE, "arch": platform.machine()}
+
 BACKUP_DIR = "IMAP-Backup"
 TOKEN = secrets.token_urlsafe(24)
 
@@ -838,6 +852,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         try:
             g = lambda k: q.get(k, [""])[0]
+            if u.path == "/api/about":
+                return self._send(200, about())
             if u.path == "/api/default_root":
                 return self._send(200, {"root": default_root()})
             if u.path == "/api/drives":
@@ -953,7 +969,9 @@ main{flex:1;min-height:0;display:flex}
 section{display:none;flex:1;min-width:0}
 section.on{display:flex}
 #backup{padding:24px;gap:20px;overflow:auto;flex-wrap:wrap;align-content:flex-start}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:18px 20px;width:430px;box-shadow:0 4px 18px #1b1d2a0d}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:18px 20px;flex:1 1 380px;max-width:560px;min-width:0;box-shadow:0 4px 18px #1b1d2a0d}
+#about{font-size:11px;opacity:.85;margin-right:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+header{flex-wrap:wrap}
 .card h2{margin:0 0 12px;font-size:15px;display:flex;align-items:center;gap:8px}
 .card h2 i{font-style:normal;background:linear-gradient(120deg,var(--ac),var(--ac2));color:#fff;width:22px;height:22px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px}
 label{display:block;margin:10px 0 4px;font-size:12px;color:var(--mut);font-weight:500}
@@ -968,8 +986,8 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 .drive:hover{border-color:#b9bcf5}.drive.sel{border-color:var(--ac);background:#f0f0ff;box-shadow:0 0 0 3px #5b5ff01f}
 .drive small{display:block;color:var(--mut)}
 .badge{font-size:11px;background:#1fb978;color:#fff;border-radius:10px;padding:2px 9px;align-self:center;white-space:nowrap}
-#prog-card{width:100%;max-width:884px}
-.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:4px 0 14px}
+#prog-card{flex:1 1 100%;max-width:none}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:4px 0 14px}
 .tile{background:#f6f7fd;border-radius:10px;padding:10px 12px}
 .tile b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
 .tile span{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.5px}
@@ -984,7 +1002,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 #now.err .dot{background:#e5484d}
 @keyframes pu{0%{box-shadow:0 0 0 0 #1fb97888}100%{box-shadow:0 0 0 10px #1fb97800}}
 #now span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#log{background:#14152a;border-radius:10px;font:12px ui-monospace,Menlo,Consolas,monospace;padding:10px 12px;height:230px;overflow:auto;margin-top:12px}
+#log{background:#14152a;border-radius:10px;font:12px ui-monospace,Menlo,Consolas,monospace;padding:10px 12px;height:clamp(150px,30vh,460px);overflow:auto;margin-top:12px}
 #log div{padding:1px 0;white-space:pre-wrap}#log .t{color:#6b7099;margin-right:8px}
 .k-info{color:#d5d8f5}.k-ok{color:#5be0a0}.k-warn{color:#f5c25b}.k-err{color:#ff7b80}
 #loadbar{position:fixed;left:0;top:0;height:3px;width:100%;z-index:9;opacity:0;transition:opacity .25s;pointer-events:none;
@@ -1000,11 +1018,11 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 .bar select{padding:7px 10px;border:1px solid var(--bd);border-radius:8px;font:inherit;background:#fafbff}
 #broot{color:var(--mut);font-size:12px}
 .panes{flex:1;min-height:0;display:flex}
-#folders{width:220px;overflow:auto;background:#fafbff;border-right:1px solid var(--bd);padding:6px}
+#folders{width:clamp(150px,18vw,260px);flex:none;overflow:auto;background:#fafbff;border-right:1px solid var(--bd);padding:6px}
 .f{padding:7px 10px;cursor:pointer;display:flex;justify-content:space-between;white-space:nowrap;border-radius:8px;margin-bottom:1px}
 .f:hover{background:#eceefa}.f.on{background:linear-gradient(120deg,var(--ac),var(--ac2));color:#fff}
 .f span{opacity:.65;font-size:12px;margin-left:8px}
-#list{width:390px;overflow:auto;background:#fff;border-right:1px solid var(--bd)}
+#list{width:clamp(250px,30vw,440px);flex:none;overflow:auto;background:#fff;border-right:1px solid var(--bd)}
 .m{padding:10px 14px;border-bottom:1px solid #eff0f7;cursor:pointer}
 .m:hover{background:#f6f7fd}.m.on{background:#eceeff;box-shadow:inset 3px 0 0 var(--ac)}
 .m.unread b{font-weight:700}.m:not(.unread) b{font-weight:500}
@@ -1021,10 +1039,18 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 #atts a:hover{background:#dfe2fa}
 #body{flex:none;border:0;width:100%;min-height:300px;background:#fff}
 .empty{color:#9aa0b8;padding:34px;text-align:center}
+@media (max-width:900px){#backup{padding:14px;gap:14px}.card{flex-basis:100%;max-width:none}.bar{flex-wrap:wrap}.bar input[type=search]{max-width:none!important;flex:1 1 160px}}
+@media (max-width:760px){
+ header h1{display:none}#about{display:none}
+ .panes{flex-direction:column}
+ #folders{width:100%;height:110px;border-right:0;border-bottom:1px solid var(--bd)}
+ #list{width:100%;height:38%;border-right:0;border-bottom:1px solid var(--bd)}
+ #view{min-height:0;flex:1}}
+@media (max-height:600px){#log{height:120px}.tile b{font-size:16px}}
 </style></head><body>
 <div id="loadbar"></div>
 <header><svg viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#fff" opacity=".18"/><rect x="14" y="10" width="36" height="22" rx="4" fill="#fff"/><path d="M16 13l16 12 16-12" fill="none" stroke="#7b3fe4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 35v8m-5-4l5 5 5-5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><rect x="12" y="47" width="40" height="9" rx="4" fill="#fff"/><circle cx="45" cy="51.5" r="2" fill="#1fb978"/></svg><h1>IMAP Backup</h1>
-<button class="tab on" data-t="backup">Backup</button><button class="tab" data-t="browse">Browse</button><span style="flex:1"></span><button class="s" onclick="quit()">Quit</button></header>
+<button class="tab on" data-t="backup">Backup</button><button class="tab" data-t="browse">Browse</button><span style="flex:1"></span><span id="about" title="Build information"></span><button class="s" onclick="quit()">Quit</button></header>
 <main>
 <section id="backup" class="on">
  <div class="card"><h2><i>1</i>Backup drive</h2>
@@ -1191,6 +1217,7 @@ async function show(file){
   try{new ResizeObserver(fit).observe(d.body)}catch(e){}};
  fr.srcdoc=csp+(m.html?m.body:'<pre style="white-space:pre-wrap;font:14px system-ui">'+esc(m.body)+"</pre>");}
 async function quit(){if(confirm("Quit IMAP Backup? (A running backup will stop.)")){await api("/api/quit",{method:"POST",body:"{}"}).catch(()=>{});document.body.innerHTML='<div class="empty">Closed. You can close this tab.</div>'}}
+api("/api/about",{},true).then(a=>{$("about").textContent=`${a.version.startsWith("v")?a.version:"build "+a.version} · ${a.kind} · ${a.arch} · ${a.window}`});
 loadDrives();
 api("/api/default_root").then(async r=>{if(r.root){await setRoot(r.root);document.querySelector('[data-t=browse]').click()}});
 </script></body></html>
@@ -1217,7 +1244,9 @@ def main():
         except KeyboardInterrupt:
             pass
         return
-    win = webview.create_window("IMAP Backup", url, width=1280, height=820, min_size=(900, 560))
+    global WINDOW_MODE
+    WINDOW_MODE = "native window"
+    win = webview.create_window("IMAP Backup", url, width=1280, height=820, min_size=(640, 480))
     def serve():
         srv.serve_forever()
         try:
