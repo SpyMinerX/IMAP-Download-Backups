@@ -274,6 +274,18 @@ def fetch_flags(c):
                 sizes[int(m.group(1))] = int(sz.group(1))
     return out, sizes
 
+def uidset(uids):
+    """[5,6,7,10] -> '5:7,10' (ranges are much cheaper for servers than long comma lists)."""
+    u = sorted(uids)
+    out, i = [], 0
+    while i < len(u):
+        j = i
+        while j + 1 < len(u) and u[j + 1] == u[j] + 1:
+            j += 1
+        out.append(str(u[i]) if i == j else f"{u[i]}:{u[j]}")
+        i = j + 1
+    return ",".join(out)
+
 def with_retry(sess, what, fn, retries=RETRIES):
     """Run fn(connection); on network trouble reconnect and try again."""
     for attempt in range(1, retries + 1):
@@ -338,9 +350,15 @@ def run_backup(p):
             os.makedirs(fdir, exist_ok=True)
             state_path = os.path.join(fdir, ".state.json")
             state = load_json(state_path, {"uidvalidity": None, "uids": []})
+            tm = {}
             def scan(c):
+                t0 = time.time()
                 uv_, uids_ = select_folder(c, name)
-                return (uv_, uids_) + (fetch_flags(c) if uids_ else ({}, {}))
+                tm["open"] = time.time() - t0
+                t0 = time.time()
+                r = fetch_flags(c) if uids_ else ({}, {})
+                tm["flags"] = time.time() - t0
+                return (uv_, uids_) + r
             uv, uids, flags, sizes = with_retry(sess, f"scanning {name}", scan)
             if state["uidvalidity"] not in (None, uv):
                 J.say(f"{name}: server renumbered mails (UIDVALIDITY changed) – re-checking everything", "warn")
@@ -349,10 +367,11 @@ def run_backup(p):
             state["flags"] = {str(u): f for u, f in flags.items()}  # read/starred etc., refreshed every run
             save_json(state_path, state)
             have = set(state["uids"])
-            todo = [u for u in uids if u not in have]
+            todo = sorted((u for u in uids if u not in have), reverse=True)   # newest first
             P["server_total"] += len(uids)
             P["need_total"] += len(todo)
-            J.say(f"{name}: {len(uids):,} mails on server, {len(todo):,} to download")
+            J.say(f"{name}: {len(uids):,} mails on server, {len(todo):,} to download "
+                  f"(server: open {tm.get('open', 0):.1f}s, flags {tm.get('flags', 0):.1f}s)")
             plans.append({"name": name, "fdir": fdir, "state_path": state_path, "state": state,
                           "todo": todo, "total": len(uids), "sizes": sizes})
 
@@ -635,7 +654,7 @@ def download_folder(sess, pl):
                 if ws.get("sel") != (c, name):   # (re)select on first use and after any reconnect
                     select_folder(c, name)
                     ws["sel"] = (c, name)
-                return c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
+                return c.uid("FETCH", uidset(batch), "(BODY.PEEK[] INTERNALDATE)")
             t0 = time.time()
             try:
                 typ, d = with_retry(ws, f"downloading {name}", fetch, RETRIES if len(batch) == 1 else 1)
@@ -709,6 +728,9 @@ def download_folder(sess, pl):
                 errors.append(e)
                 return
             t1 = time.time()
+            if P.get("reqs", 0) < 6:
+                P["reqs"] = P.get("reqs", 0) + 1
+                J.say(f"Request #{P['reqs']}: {len(batch)} mails in {t1 - t0:.1f}s ({human_bytes(sum(len(it[1]) for it in d if isinstance(it, tuple)))})")
             tuner.record(planned, sum(len(it[1]) for it in d if isinstance(it, tuple)), t1 - t0)
             got, written = set(), []
             for item in d:
