@@ -57,6 +57,9 @@ The **Upload** tab copies a backup into any other IMAP account, for example afte
 ## Downloading well
 
 - **Progress:** total on the server, downloaded, speed, time left, live bytes received, and where time goes (server vs. drive).
+- **Download to this computer first** (on by default): mails are saved on your computer's fast disk and copied to the drive in the
+  background, so a slow USB stick (FAT32 sticks on a Mac are often very slow) no longer holds back the download. Finished mails
+  are removed from the staging folder (`~/.imap-backup-staging`) once they are safely on the drive; anything left over is copied on the next run.
 - **Parallel connections** (1–8, default 4): more is faster if the server is the bottleneck. Servers that limit logins may do better with 1–2;
   a connection the server stalls is dropped automatically.
 - **Mails per request:** leave empty for **automatic** – the app measures real throughput and picks the fastest size. Or set a fixed number.
