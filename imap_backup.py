@@ -193,6 +193,22 @@ def tls_context():
             continue
     return ssl.create_default_context()
 
+def block_indexing(root):
+    """macOS: keep Spotlight from indexing a backup drive (it slows writes to a crawl). Only for drives under /Volumes."""
+    try:
+        if sys.platform != "darwin":
+            return
+        p = os.path.abspath(root)
+        while p != "/" and not os.path.ismount(p):
+            p = os.path.dirname(p)
+        if p.startswith("/Volumes/") and os.path.isdir(p):
+            flag = os.path.join(p, ".metadata_never_index")
+            if not os.path.exists(flag):
+                open(flag, "w").close()
+                JOB.say("Told Spotlight not to index this drive (keeps it fast)", "ok")
+    except Exception:
+        pass
+
 def ensure_viewer(base):
     """Keep a copy of the viewer apps (Windows exe + macOS app) on the backup drive."""
     import urllib.request
@@ -410,6 +426,7 @@ def run_backup(p):
             acc = dacc
         os.makedirs(dacc, exist_ok=True)
         os.makedirs(acc, exist_ok=True)
+        block_indexing(root)
         save_json(os.path.join(root, BACKUP_DIR, "backup.json"), {"app": "imap-backup", "version": 1})
         save_json(os.path.join(dacc, "account.json"), {
             "host": p["host"], "port": p.get("port"), "user": p["user"], "ssl": p.get("ssl", True),
