@@ -282,7 +282,8 @@ def with_retry(sess, what, fn, retries=RETRIES):
         except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
             if JOB.stop:
                 raise
-            JOB.say(f"Connection problem while {what} ({e}). Reconnecting – attempt {attempt}/{retries} …", "warn")
+            JOB.say(f"Connection problem while {what} ({e}). "
+                    + (f"Reconnecting – attempt {attempt}/{retries} …" if attempt < retries else "Giving up on this request"), "warn")
             if attempt == retries:
                 raise
             time.sleep(min(2 * attempt, 10))
@@ -519,14 +520,29 @@ class Tuner:
         self.fixed = max(0, min(200, int(fixed or 0)))
         self.i, self.samples, self.best, self.locked = 1, [], None, False
         self.first, self.since, self.rate = True, 0, 0.0
+        self.cap = 10 ** 9      # lowered when the server times out on big requests
         self.lock = threading.Lock()
 
     def next_size(self):
         with self.lock:
             if self.first:          # tiny first request = quick visible progress
                 self.first = False
-                return min(5, self.fixed or 5)
-            return self.fixed or self.LADDER[self.i]
+                return min(5, self.fixed or 5, self.cap)
+            return min(self.fixed or self.LADDER[self.i], self.cap)
+
+    def shrink(self, n):
+        """A request of this many mails timed out: never ask for more than n again."""
+        with self.lock:
+            self.cap = max(1, min(self.cap, n))
+            if not self.fixed:
+                idx = 0
+                for k, v in enumerate(self.LADDER):
+                    if v <= self.cap:
+                        idx = k
+                self.i, self.locked, self.since, self.samples = idx, True, 0, []
+                self.best = (self.best[0] if self.best else 0.0, idx)
+            JOB.progress["batch_now"] = min(self.fixed or self.LADDER[self.i], self.cap)
+            JOB.say(f"Server too slow for bigger requests – using at most {self.cap} mails per request", "warn")
 
     def record(self, planned, nbytes, secs):
         if self.fixed or secs <= 0 or nbytes <= 0:
@@ -597,7 +613,7 @@ def download_folder(sess, pl):
 
     want = max(1, min(8, int(sess["p"].get("workers") or 4)))
     n_workers = max(1, min(want, len(todo) // 5))
-    errors, extra = [], []
+    errors, extra, fails = [], [], [0]
     last_save = [time.time()]
 
     def worker(idx):
@@ -622,17 +638,46 @@ def download_folder(sess, pl):
                 return c.uid("FETCH", ",".join(map(str, batch)), "(BODY.PEEK[] INTERNALDATE)")
             t0 = time.time()
             try:
-                typ, d = with_retry(ws, f"downloading {name}", fetch, RETRIES if idx == 0 else 1)
+                typ, d = with_retry(ws, f"downloading {name}", fetch, RETRIES if len(batch) == 1 else 1)
                 if typ != "OK":
                     raise RuntimeError(f"fetch failed in {name}: {d}")
+                fails[0] = 0
             except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
-                if idx and not J.stop:   # an extra connection stalled: hand the batch back, keep the others going
-                    with PLOCK:
-                        requeue.append(batch)
-                    J.say(f"Server stalled connection #{idx + 1} – dropping it, continuing with fewer connections", "warn")
+                if J.stop:
                     return
-                errors.append(e)
-                return
+                if len(batch) > 1:
+                    # the server went silent too long for this many mails: split the request, remember the limit
+                    h = len(batch) // 2
+                    with PLOCK:
+                        requeue.append(batch[h:])
+                        requeue.append(batch[:h])
+                    tuner.shrink(h)
+                    J.say(f"{name}: a request of {len(batch)} mails failed – retrying as smaller requests", "warn")
+                    time.sleep(2)
+                    try:
+                        try:
+                            ws["c"].shutdown()
+                        except Exception:
+                            pass
+                        ws["c"] = connect(sess["p"])
+                    except Exception as e2:
+                        if idx:
+                            J.say(f"Could not reconnect connection #{idx + 1} ({e2}) – continuing with fewer connections", "warn")
+                        else:
+                            errors.append(e2)
+                        return
+                    continue
+                fails[0] += 1       # a single mail that never arrives: skip it (retried on the next run)
+                J.say(f"{name}: skipped mail UID {batch[0]} after repeated errors ({e}) – it will be retried next run", "warn")
+                if fails[0] >= 5:
+                    errors.append(e)
+                    return
+                try:
+                    ws["c"] = connect(sess["p"])
+                except Exception as e2:
+                    errors.append(e2)
+                    return
+                continue
             except Exception as e:
                 errors.append(e)
                 return
