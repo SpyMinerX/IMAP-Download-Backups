@@ -14,6 +14,7 @@ downloads mails that are not on the drive yet. Nothing is ever deleted from the 
 Only the Python standard library is used.
 """
 import base64, email, email.parser, email.policy, email.utils, html, imaplib, json, os, platform, re
+import concurrent.futures, hashlib, shutil
 import secrets, socket, ssl, string, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
@@ -92,7 +93,8 @@ class Job:
                          "server_total": 0, "need_total": 0, "done": 0, "bytes": 0,
                          "folder_done": 0, "folder_total": 0, "current": "",
                          "started": 0, "last_activity": 0, "finished": False,
-                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0, "batch_now": 0, "mode": "backup"}
+                         "t_server": 0.0, "t_disk": 0.0, "next_log": 100, "recv": 0, "batch_now": 0, "mode": "backup",
+                         "staged": False, "synced": 0}
 
     def say(self, msg, kind="info"):
         with self.lock:
@@ -306,17 +308,110 @@ def with_retry(sess, what, fn, retries=RETRIES):
             sess["c"] = connect(sess["p"])
             JOB.say("Reconnected, continuing", "ok")
 
+class Syncer:
+    """Copies finished mails from the fast local staging folder to the (slow) backup drive."""
+    def __init__(self, sacc, dacc):
+        self.sacc, self.dacc = sacc, dacc
+        self.ev, self.t, self.closed = threading.Event(), None, False
+        self.copied, self.next_log, self.failed = 0, 200, False
+
+    def start(self):
+        def loop():
+            while not self.ev.wait(3):
+                if not self.once():
+                    time.sleep(10)
+        self.t = threading.Thread(target=loop, daemon=True)
+        self.t.start()
+
+    def _state(self, sdir, ddir, copied):
+        sst = load_json(os.path.join(sdir, ".state.json"), None)
+        if not sst:
+            return
+        dpath = os.path.join(ddir, ".state.json")
+        dst = load_json(dpath, None)
+        uids = set(copied)
+        if dst and dst.get("uidvalidity") == sst.get("uidvalidity"):
+            uids |= set(dst.get("uids", []))
+        new = dict(sst)
+        new["uids"] = sorted(uids)
+        os.makedirs(ddir, exist_ok=True)
+        save_json(dpath, new)
+
+    def _copy(self, src, dst):
+        st = os.stat(src)
+        shutil.copyfile(src, dst + ".part")
+        os.replace(dst + ".part", dst)
+        os.utime(dst, (st.st_mtime, st.st_mtime))
+        if os.path.getsize(dst) != st.st_size:
+            raise OSError("size mismatch after copy")
+        os.remove(src)
+
+    def once(self):
+        """One pass over the staging folder. Returns False if the drive gave errors."""
+        try:
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                for dirpath, dirs, files in os.walk(self.sacc):
+                    names = sorted(x for x in files if x.endswith(".eml"))
+                    ddir = os.path.join(self.dacc, os.path.relpath(dirpath, self.sacc))
+                    if not names and ".state.json" not in files:
+                        continue
+                    os.makedirs(ddir, exist_ok=True)
+                    for k in range(0, len(names), 200):
+                        chunk = names[k:k + 200]
+                        futs = [(nm, pool.submit(self._copy, os.path.join(dirpath, nm), os.path.join(ddir, nm))) for nm in chunk]
+                        ok = []
+                        for nm, fu in futs:
+                            fu.result()
+                            ok.append(uid_of(nm))
+                        self._state(dirpath, ddir, ok)
+                        self.copied += len(ok)
+                        JOB.progress["synced"] = self.copied
+                        if self.copied >= self.next_log:
+                            self.next_log = self.copied + 500
+                            JOB.say(f"Copied {self.copied:,} mails to the drive", "ok")
+                    if not names:
+                        self._state(dirpath, ddir, [])    # flags etc. for folders without new mails
+            self.failed = False
+            return True
+        except Exception as e:
+            if not self.failed:
+                JOB.say(f"Drive problem while copying ({e}) – mails stay safe on this computer and are copied next time", "warn")
+            self.failed = True
+            return False
+
+    def finish(self, show=True):
+        if self.closed:
+            return
+        self.closed = True
+        self.ev.set()
+        if self.t:
+            self.t.join(timeout=600)
+        left = sum(1 for _, _, fs in os.walk(self.sacc) for x in fs if x.endswith(".eml"))
+        if left and show:
+            JOB.progress["phase"] = "syncing"
+            JOB.say(f"Copying the last {left:,} mails to the drive … (do not unplug it)")
+        self.once()
+
 def run_backup(p):
     J = JOB
     P = J.progress
+    syncer = None
     try:
         root = p["root"]
         if not os.path.isdir(root):
             raise RuntimeError("Backup drive/folder does not exist")
-        acc = account_dir(root, p["host"], p["user"])
+        dacc = account_dir(root, p["host"], p["user"])
+        if p.get("stage"):
+            # download to a fast local folder first; a background thread copies finished mails to the drive
+            sroot = os.path.join(os.path.expanduser("~"), ".imap-backup-staging", hashlib.sha1(dacc.encode()).hexdigest()[:12])
+            acc = account_dir(sroot, p["host"], p["user"])
+            P["staged"] = True
+        else:
+            acc = dacc
+        os.makedirs(dacc, exist_ok=True)
         os.makedirs(acc, exist_ok=True)
         save_json(os.path.join(root, BACKUP_DIR, "backup.json"), {"app": "imap-backup", "version": 1})
-        save_json(os.path.join(acc, "account.json"), {
+        save_json(os.path.join(dacc, "account.json"), {
             "host": p["host"], "port": p.get("port"), "user": p["user"], "ssl": p.get("ssl", True),
             # plain text on purpose (user choice); only written when "remember password" is ticked
             **({"password": p["password"]} if p.get("save_password") else {})})
@@ -325,6 +420,12 @@ def run_backup(p):
             ensure_viewer(os.path.join(root, BACKUP_DIR))
         except Exception as e:
             J.say(f"Viewer files skipped: {e}", "warn")
+        if acc != dacc:
+            syncer = Syncer(acc, dacc)
+            J.say("Staging on this computer first, then copying to the drive in the background")
+            syncer.once()           # mails left over from an earlier run
+            syncer.copied = 0
+            syncer.start()
         J.say(f"Connecting to {p['host']} …")
         sess = {"p": p, "c": connect(p), "tuner": Tuner(p.get("batch"))}
         if not sess["tuner"].fixed:
@@ -349,7 +450,8 @@ def run_backup(p):
             fdir = os.path.join(acc, *[safe_name(x) for x in parts])
             os.makedirs(fdir, exist_ok=True)
             state_path = os.path.join(fdir, ".state.json")
-            state = load_json(state_path, {"uidvalidity": None, "uids": []})
+            dstate_path = os.path.join(dacc, os.path.relpath(fdir, acc), ".state.json")
+            state = load_json(dstate_path if syncer else state_path, {"uidvalidity": None, "uids": []})
             tm = {}
             def scan(c):
                 t0 = time.time()
@@ -384,11 +486,13 @@ def run_backup(p):
             P.update(folder=pl["name"], folders_done=i, folder_done=0, folder_total=len(pl["todo"]))
             if pl["todo"]:
                 download_folder(sess, pl)
-        P.update(folders_done=len(plans), phase="done", finished=not J.stop)
         try:
             sess["c"].logout()
         except Exception:
             pass
+        if syncer:
+            syncer.finish()
+        P.update(folders_done=len(plans), phase="done", finished=not J.stop)
         secs = max(time.time() - P["started"], 1)
         J.say(f"Finished: {P['done']:,} new mails ({human_bytes(P['bytes'])}) in {int(secs // 60)} min {int(secs % 60)} s", "ok")
     except Exception as e:
@@ -399,6 +503,11 @@ def run_backup(p):
             P["phase"] = "error"
             J.say(f"ERROR: {e}", "err")
     finally:
+        if syncer:
+            try:
+                syncer.finish(show=False)       # never strand downloaded mails on the staging folder
+            except Exception:
+                pass
         J.running = False
 
 KEEP_FLAGS = {"\\Seen", "\\Flagged", "\\Answered", "\\Draft"}
@@ -1300,6 +1409,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <label>Mails per request – leave empty for automatic (finds the fastest size itself)</label><input type="number" id="batch" placeholder="Auto" min="1" max="200">
   <label>Username</label><input type="text" id="user" autocomplete="off">
   <label>Password (use an app password for Gmail/iCloud/etc.)</label><input type="password" id="password" autocomplete="off">
+  <label style="margin:8px 0 0;color:var(--tx)"><input type="checkbox" id="stage" checked> Download to this computer first, then copy to the drive (much faster for slow USB sticks)</label>
   <label style="margin:8px 0 0;color:var(--tx)"><input type="checkbox" id="savepw"> Remember password on this drive</label>
   <div style="font-size:11px;color:var(--mut);margin-top:2px">Stored as plain text in the backup folder – anyone holding the drive can read it.</div>
   <button class="p" id="go" onclick="start()">⬇ Start / update backup</button>
@@ -1379,7 +1489,7 @@ async function setRoot(p){
 $("root").onchange=()=>setRoot($("root").value.trim());
 async function start(){
  try{await api("/api/backup/start",{method:"POST",body:JSON.stringify({root:$("root").value.trim(),host:$("host").value.trim(),
-  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4,batch:+$("batch").value||0})});poll();}
+  port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,stage:$("stage").checked,workers:+$("workers").value||4,batch:+$("batch").value||0})});poll();}
  catch(e){alert(e.message)}}
 async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})}
 let timer,LOGDATA=[],LOGSIG="";
@@ -1410,10 +1520,10 @@ async function poll(){
  $("pfill").style.width=(p.phase==="scanning"||p.phase==="connecting"?5:pct)+"%";
  $("pbar").classList.toggle("run",s.running);
  const ph={idle:"Ready",connecting:"Connecting to server…",scanning:`Counting mails in folder ${p.folders_done+1}/${p.folders_total}…`,
-  downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,uploading:`Uploading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,
+  syncing:"Copying the last mails to the drive – do not unplug it",downloading:`Downloading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,uploading:`Uploading – folder ${p.folders_done+1}/${p.folders_total}: ${p.folder}`,
   done:p.finished?(up?"Upload complete ✓":"Backup complete ✓"):"Stopped",error:"Failed"}[p.phase]||"";
  $("pl").textContent=ph;$("pr").textContent=p.need_total?pct.toFixed(1)+"%  ·  "+hb(p.bytes):"";
- const tt=p.t_server+p.t_disk;$("bn").textContent=p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing to drive ${Math.round(p.t_disk/tt*100)}%`+(p.batch_now?` · ${p.batch_now} mails/request`:""):"";
+ const tt=p.t_server+p.t_disk;$("bn").textContent=(p.phase==="downloading"&&tt>0?`Time spent: waiting for server ${Math.round(p.t_server/tt*100)}% · writing ${p.staged?"locally":"to drive"} ${Math.round(p.t_disk/tt*100)}%`+(p.batch_now?` · ${p.batch_now} mails/request`:""):"")+((p.staged&&(p.phase==="downloading"||p.phase==="syncing"))?`${p.phase==="downloading"&&tt>0?" · ":""}${p.synced.toLocaleString()} of ${p.done.toLocaleString()} copied to the drive`:"");
  const idle=s.now-p.last_activity,n=$("now");n.className=s.running?"run":(p.phase==="error"?"err":"");
  $("nowtxt").textContent=s.running?((p.phase==="downloading"||p.phase==="uploading")&&p.current?p.current:ph)+(p.phase==="downloading"?`   ·   ${hb(p.recv)} received`:p.phase==="uploading"?`   ·   ${hb(p.bytes)} sent`:"")+(idle>8?`   (no data for ${Math.round(idle)} s – server is slow or busy, still waiting)`:""):(p.phase==="done"||p.phase==="error"?ph:"Waiting to start");
  if(s.running)timer=setTimeout(poll,700);}
