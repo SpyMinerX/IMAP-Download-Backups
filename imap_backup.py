@@ -1142,7 +1142,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
 @keyframes pu{0%{box-shadow:0 0 0 0 #1fb97888}100%{box-shadow:0 0 0 10px #1fb97800}}
 #now span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #log{background:#14152a;border-radius:10px;font:12px ui-monospace,Menlo,Consolas,monospace;padding:10px 12px;height:clamp(150px,30vh,460px);overflow:auto;margin-top:12px}
-#log div{padding:1px 0;white-space:pre-wrap}#log .t{color:#6b7099;margin-right:8px}
+#log div{padding:1px 0;white-space:pre-wrap;user-select:text;-webkit-user-select:text}#log{user-select:text;-webkit-user-select:text}#log .t{color:#6b7099;margin-right:8px}
 .k-info{color:#d5d8f5}.k-ok{color:#5be0a0}.k-warn{color:#f5c25b}.k-err{color:#ff7b80}
 #loadbar{position:fixed;left:0;top:0;height:3px;width:100%;z-index:9;opacity:0;transition:opacity .25s;pointer-events:none;
  background:linear-gradient(90deg,transparent,#fff 40%,#ffd86b 60%,transparent);background-size:50% 100%;background-repeat:no-repeat;animation:ld 1.1s linear infinite}
@@ -1222,6 +1222,7 @@ button:disabled{opacity:.5;cursor:default;transform:none!important}
   <div class="pct"><span id="pl">Ready</span><span id="pr"></span></div>
   <div id="bn" style="font-size:12px;color:var(--mut);margin:-4px 0 10px;min-height:16px"></div>
   <div id="now"><span class="dot"></span><span id="nowtxt">Waiting to start</span></div>
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px"><button class="s" onclick="copyLog(false)">Copy log</button><button class="s" onclick="copyLog(true)">Copy errors only</button><span id="copied" style="font-size:12px;color:var(--mut);align-self:center"></span></div>
   <div id="log"></div></div>
 </section>
 <section id="upload">
@@ -1287,13 +1288,21 @@ async function start(){
   port:+$("port").value,ssl:$("ssl").checked,user:$("user").value.trim(),password:$("password").value,save_password:$("savepw").checked,workers:+$("workers").value||4,batch:+$("batch").value||0})});poll();}
  catch(e){alert(e.message)}}
 async function stopJob(){await api("/api/backup/stop",{method:"POST",body:"{}"})}
-let timer;
+let timer,LOGDATA=[],LOGSIG="";
+async function copyLog(errOnly){
+ const rows=LOGDATA.filter(e=>!errOnly||e.k==="err"||e.k==="warn"||e.k==="error");
+ const txt=rows.map(e=>e.t+"  "+e.m).join("\n");
+ let ok=false;try{await navigator.clipboard.writeText(txt);ok=true}catch(_){}
+ if(!ok){const a=document.createElement("textarea");a.value=txt;document.body.appendChild(a);a.select();try{ok=document.execCommand("copy")}catch(_){}a.remove()}
+ $("copied").textContent=ok?"Copied "+rows.length+" lines":"Copy failed - select the text in the log instead";
+ setTimeout(()=>$("copied").textContent="",3000)}
 async function poll(){
  clearTimeout(timer);const s=await api("/api/status");const p=s.progress;
  const L=$("log"),atBottom=L.scrollHeight-L.scrollTop-L.clientHeight<40;
- L.innerHTML="";s.log.forEach(e=>{const d=document.createElement("div");d.className="k-"+e.k;
+ LOGDATA=s.log;const sig=s.log.length+"|"+(s.log.length?s.log[s.log.length-1].m:"");
+ if(sig!==LOGSIG){LOGSIG=sig;L.innerHTML="";s.log.forEach(e=>{const d=document.createElement("div");d.className="k-"+e.k;
   d.innerHTML='<span class="t"></span><span></span>';d.children[0].textContent=e.t;d.children[1].textContent=e.m;L.appendChild(d)});
- if(atBottom)L.scrollTop=1e9;
+ if(atBottom)L.scrollTop=1e9}
  $("go").disabled=s.running;$("ugo").disabled=s.running;$("stop").style.display=s.running?"":"none";
  const el=Math.max(s.now-p.started,1),rate=p.done/el,left=p.need_total-p.done;
  const fmt=n=>n.toLocaleString(),hb=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":n<1073741824?(n/1048576).toFixed(1)+" MB":(n/1073741824).toFixed(2)+" GB";
