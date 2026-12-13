@@ -367,7 +367,7 @@ class Syncer:
         try:
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
                 for dirpath, dirs, files in os.walk(self.sacc):
-                    names = sorted(x for x in files if x.endswith(".eml"))
+                    names = sorted(x for x in files if is_eml(x))
                     ddir = os.path.join(self.dacc, os.path.relpath(dirpath, self.sacc))
                     if not names and ".state.json" not in files:
                         continue
@@ -402,7 +402,7 @@ class Syncer:
         self.ev.set()
         if self.t:
             self.t.join(timeout=600)
-        left = sum(1 for _, _, fs in os.walk(self.sacc) for x in fs if x.endswith(".eml"))
+        left = sum(1 for _, _, fs in os.walk(self.sacc) for x in fs if is_eml(x))
         if left and show:
             JOB.progress["phase"] = "syncing"
             JOB.say(f"Copying the last {left:,} mails to the drive … (do not unplug it)")
@@ -570,7 +570,7 @@ def run_upload(p):
             if wanted and fo["path"] not in wanted:
                 continue
             fdir = safe_join(root, account, *fo["path"].split("/"))
-            files = sorted((f for f in os.listdir(fdir) if f.endswith(".eml")), key=uid_of)
+            files = sorted((f for f in os.listdir(fdir) if is_eml(f)), key=uid_of)
             if not files:
                 continue
             up_path = os.path.join(fdir, ".uploaded.json")
@@ -981,7 +981,7 @@ def list_folders(root, account):
     out = []
     for dp, dn, fn in os.walk(acc):
         dn[:] = sorted(x for x in dn if not x.startswith("."))
-        emls = [f for f in fn if f.endswith(".eml")]
+        emls = [f for f in fn if is_eml(f)]
         rel = os.path.relpath(dp, acc)
         if rel == ".":
             continue
@@ -1072,12 +1072,16 @@ def start_indexer(fdir, files):
     threading.Thread(target=work, daemon=True).start()
     return st
 
+def is_eml(name):
+    """A real mail file. Ignores the hidden '._name' shadow files macOS creates on FAT/exFAT drives."""
+    return name.endswith(".eml") and not name.startswith(".")
+
 def uid_of(fn):
     m = re.search(r"_(\d+)\.eml$", fn)
     return int(m.group(1)) if m else 0
 
 def list_eml(fdir):
-    return sorted((f for f in os.listdir(fdir) if f.endswith(".eml")), key=uid_of, reverse=True)
+    return sorted((f for f in os.listdir(fdir) if is_eml(f)), key=uid_of, reverse=True)
 
 def attachments_of(msg):
     return [p for p in msg.walk() if not p.is_multipart()
