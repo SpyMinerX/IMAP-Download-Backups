@@ -645,6 +645,33 @@ def download_folder(sess, pl):
             except (imaplib.IMAP4.abort, socket.error, OSError, ssl.SSLError) as e:
                 if J.stop:
                     return
+                if not (isinstance(e, TimeoutError) or "timed out" in str(e)):
+                    # the server closed the connection (not a timeout): smaller requests won't help.
+                    # Hand the batch back whole, use fewer connections, and wait before reconnecting.
+                    with PLOCK:
+                        requeue.append(batch)
+                    if idx:
+                        J.say(f"Server closed connection #{idx + 1} – continuing with fewer connections", "warn")
+                        return
+                    fails[0] += 1
+                    if fails[0] >= 8:
+                        errors.append(e)
+                        return
+                    J.say("Server closed the connection – waiting 15 s, then reconnecting", "warn")
+                    for _ in range(15):
+                        if J.stop:
+                            return
+                        time.sleep(1)
+                    try:
+                        try:
+                            ws["c"].shutdown()
+                        except Exception:
+                            pass
+                        ws["c"] = connect(sess["p"])
+                    except Exception as e2:
+                        errors.append(e2)
+                        return
+                    continue
                 if len(batch) > 1:
                     # the server went silent too long for this many mails: split the request, remember the limit
                     h = len(batch) // 2
